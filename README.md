@@ -23,9 +23,9 @@
 ---
 
 CamOffload is a lightweight Windows front end around FFmpeg for action-cam footage. Select clips straight
-from the camera or its card, and it copies, encodes and writes them **concurrently** – the original goes
-untouched to the backup location you choose (internal drive, external disk or network share), and a
-verified HEVC copy that is typically **25–35 % smaller** goes next to it.
+from the camera or its card, and it copies, encodes and writes them **concurrently**: a verified HEVC
+copy that is typically **25–35 % smaller** goes to the destination you choose (internal drive, external
+disk or network share), and originals you want to keep go untouched to a backup folder.
 
 No installer, no runtime, no dependencies beyond FFmpeg: two PowerShell scripts and an optional
 30 KB launcher.
@@ -45,11 +45,12 @@ No installer, no runtime, no dependencies beyond FFmpeg: two PowerShell scripts 
 
 |  |  |
 |---|---|
-| **Three-stage pipeline** | Read from the camera, encode on the GPU and write to the destination, all overlapping. |
-| **Per-file actions** | `komprimieren` (back up + compress) or `nur sichern` (back up only, e.g. for Gyroflow). |
+| **Three-stage pipeline** | Reading from the camera, GPU encoding and writing to the destination each run in their own thread. |
+| **Per-file actions** | `komprimieren` (compressed copy; original optionally backed up too) or `nur sichern` (original only, e.g. for Gyroflow). |
 | **Pattern exclusion** | `*.LRF;*.JPG` style filters, with optional deletion from the card after a complete run. |
 | **Pause & resume** | Pause after the current clip, cancel instantly, resume later – finished files are skipped. |
-| **Verified output** | Frame count must match and the result must be smaller, otherwise the original is kept. |
+| **Verified output** | Frame count must match and the result must be smaller, otherwise the original is kept. Every written file is read back from the destination and checked by SHA-256. |
+| **Safe card cleanup** | Optionally delete finished clips from the card, only after their copy at the destination passed the checksum. |
 | **Smart passthrough** | Low-bitrate (< 50 Mbit/s) and already edited clips are copied 1:1. |
 | **Metadata preserved** | Container metadata and file timestamps carry over. |
 

@@ -9,7 +9,7 @@ $BatchSrc = 'D:\Videos\Camera'
 $BatchDst = 'D:\Videos\Camera (compressed)'
 $BatchState = ''   # optional: JSONL-Liste eines separaten Stapel-Skripts, leer = aus
 
-$cfg = @{ quelle = ''; ausschliessen = '*.LRF'; loeschen = $false; sichern = $true; sichernNach = $BatchSrc; kompNach = $BatchDst; qp = 33; preset = 'balanced' }
+$cfg = @{ quelle = ''; ausschliessen = '*.LRF'; loeschen = $false; origAuch = $false; quelleLoeschen = $false; sichernNach = $BatchSrc; kompNach = $BatchDst; qp = 33; preset = 'balanced' }
 if (Test-Path $CfgFile) { try { (Get-Content $CfgFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } } catch {} }
 if (-not $cfg.quelle -or -not (Test-Path $cfg.quelle)) {
     $cam = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.FileSystemLabel -match 'OsmoAction|SD_Card|DJI' } | Select-Object -First 1
@@ -31,7 +31,7 @@ function Auto-Comp($s) {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = 'CamOffload'; $form.ClientSize = Sz 964 800; $form.MinimumSize = Sz 820 640
+$form.Text = 'CamOffload'; $form.ClientSize = Sz 964 830; $form.MinimumSize = Sz 820 670
 $form.StartPosition = 'CenterScreen'; $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 try { $form.Icon = New-Object Drawing.Icon((Join-Path $App 'CamOffload.ico'), 32, 32) } catch {}
 $TL = 'Top,Left'; $TLR = 'Top,Left,Right'; $BL = 'Bottom,Left'; $BLR = 'Bottom,Left,Right'; $BR = 'Bottom,Right'; $ALL = 'Top,Bottom,Left,Right'
@@ -57,30 +57,32 @@ $btnAll    = Ctl Button 886 408 66 26 $BR @{ Text = 'Alle an' }
 
 # --- Ziel ---
 [void](Ctl Label 12 444 300 20 $BL @{ Text = '2. Ziel'; Font = $bold })
-$cbBk  = Ctl CheckBox 12 468 170 24 $BL @{ Text = 'Originale sichern nach:'; Checked = [bool]$cfg.sichern }
+[void](Ctl Label 12 472 170 20 $BL @{ Text = 'Originale nach:' })
 $tbBk  = Ctl TextBox 186 468 690 24 $BLR @{ Text = $cfg.sichernNach }
 $btnBk = Ctl Button 882 466 70 26 $BR @{ Text = '...' }
 [void](Ctl Label 12 502 170 20 $BL @{ Text = 'Komprimiert nach:' })
 $tbComp  = Ctl TextBox 186 498 690 24 $BLR @{ Text = $cfg.kompNach }
 $btnComp2 = Ctl Button 882 496 70 26 $BR @{ Text = '...' }
+$cbKeep   = Ctl CheckBox 186 528 340 24 $BL @{ Text = 'Auch die Originale der komprimierten Dateien sichern'; Checked = [bool]$cfg.origAuch }
+$cbDelSrc = Ctl CheckBox 530 528 422 24 $BLR @{ Text = 'Erledigte Videos nach Prüfung von der Quelle löschen (endgültig)'; Checked = [bool]$cfg.quelleLoeschen }
 
 # --- Einstellungen + Steuerung ---
-[void](Ctl Label 12 540 30 20 $BL @{ Text = 'QP:' })
-$numQP = Ctl NumericUpDown 44 536 52 24 $BL @{ Minimum = 20; Maximum = 45; Value = [int]$cfg.qp }
-[void](Ctl Label 108 540 48 20 $BL @{ Text = 'Preset:' })
-$cbPreset = Ctl ComboBox 158 536 100 24 $BL @{ DropDownStyle = 'DropDownList' }
+[void](Ctl Label 12 570 30 20 $BL @{ Text = 'QP:' })
+$numQP = Ctl NumericUpDown 44 566 52 24 $BL @{ Minimum = 20; Maximum = 45; Value = [int]$cfg.qp }
+[void](Ctl Label 108 570 48 20 $BL @{ Text = 'Preset:' })
+$cbPreset = Ctl ComboBox 158 566 100 24 $BL @{ DropDownStyle = 'DropDownList' }
 [void]$cbPreset.Items.AddRange(@('quality', 'balanced', 'speed')); $cbPreset.SelectedItem = $cfg.preset
-[void](Ctl Label 266 540 260 20 $BL @{ Text = 'empfohlen: QP 33 + balanced'; ForeColor = [Drawing.SystemColors]::GrayText })
-$btnStart  = Ctl Button 600 532 110 30 $BR @{ Text = 'Start'; Font = $bold }
-$btnPause  = Ctl Button 716 532 120 30 $BR @{ Text = 'Pause'; Enabled = $false }
-$btnCancel = Ctl Button 842 532 110 30 $BR @{ Text = 'Abbrechen'; Enabled = $false }
+[void](Ctl Label 266 570 260 20 $BL @{ Text = 'empfohlen: QP 33 + balanced'; ForeColor = [Drawing.SystemColors]::GrayText })
+$btnStart  = Ctl Button 600 562 110 30 $BR @{ Text = 'Start'; Font = $bold }
+$btnPause  = Ctl Button 716 562 120 30 $BR @{ Text = 'Pause'; Enabled = $false }
+$btnCancel = Ctl Button 842 562 110 30 $BR @{ Text = 'Abbrechen'; Enabled = $false }
 
 # --- Fortschritt ---
-$pb = Ctl ProgressBar 12 572 940 18 $BLR @{ Maximum = 1000 }
-$lblCopy = Ctl Label 12 596 940 20 $BLR @{ Text = 'Holen:'; AutoEllipsis = $true }
-$lblEnc  = Ctl Label 12 616 940 20 $BLR @{ Text = 'Komprimieren:'; AutoEllipsis = $true }
-$lblUp   = Ctl Label 12 636 940 20 $BLR @{ Text = 'Hochladen:'; AutoEllipsis = $true }
-$tbLog = Ctl TextBox 12 660 940 128 $BLR @{ Multiline = $true; ScrollBars = 'Vertical'; ReadOnly = $true; Font = New-Object Drawing.Font('Consolas', 8.5) }
+$pb = Ctl ProgressBar 12 602 940 18 $BLR @{ Maximum = 1000 }
+$lblCopy = Ctl Label 12 626 940 20 $BLR @{ Text = 'Holen:'; AutoEllipsis = $true }
+$lblEnc  = Ctl Label 12 646 940 20 $BLR @{ Text = 'Komprimieren:'; AutoEllipsis = $true }
+$lblUp   = Ctl Label 12 666 940 20 $BLR @{ Text = 'Hochladen:'; AutoEllipsis = $true }
+$tbLog = Ctl TextBox 12 690 940 128 $BLR @{ Multiline = $true; ScrollBars = 'Vertical'; ReadOnly = $true; Font = New-Object Drawing.Font('Consolas', 8.5) }
 
 $script:running = $false; $script:bulk = $false; $script:lastAuto = Auto-Comp $tbBk.Text
 $gray = [Drawing.SystemColors]::GrayText; $normal = [Drawing.SystemColors]::WindowText
@@ -183,18 +185,16 @@ $tbBk.Add_TextChanged({
     if ($auto -and (-not $tbComp.Text.Trim() -or $tbComp.Text.Trim().TrimEnd('\') -eq ([string]$script:lastAuto).TrimEnd('\'))) { $tbComp.Text = $auto }
     $script:lastAuto = $auto
 })
-$cbBk.Add_CheckedChanged({ $tbBk.Enabled = $cbBk.Checked; $btnBk.Enabled = $cbBk.Checked })
 $btnBk.Add_Click({ $p = Pick-Folder 'Ordner für die Originale auf dem NAS (z. B. ...\2026\11 November\Radfahren)' $tbBk.Text; if ($p) { $tbBk.Text = $p } })
 $btnComp2.Add_Click({ $p = Pick-Folder 'Ordner für die komprimierten Dateien' $tbComp.Text; if ($p) { $tbComp.Text = $p } })
 
 function Set-Running($on) {
     $script:running = $on
-    foreach ($c in @($btnFolder, $btnFiles, $tbEx, $cbDel, $btnOnlyBk, $btnComp, $btnAll, $cbBk, $tbBk, $btnBk, $tbComp, $btnComp2, $numQP, $cbPreset, $btnStart)) { $c.Enabled = -not $on }
-    if (-not $on) { $tbBk.Enabled = $cbBk.Checked; $btnBk.Enabled = $cbBk.Checked }
+    foreach ($c in @($btnFolder, $btnFiles, $tbEx, $cbDel, $btnOnlyBk, $btnComp, $btnAll, $cbKeep, $cbDelSrc, $tbBk, $btnBk, $tbComp, $btnComp2, $numQP, $cbPreset, $btnStart)) { $c.Enabled = -not $on }
     $btnPause.Enabled = $on; $btnCancel.Enabled = $on; $btnPause.Text = 'Pause'
 }
 function Save-Cfg {
-    $cfg.ausschliessen = $tbEx.Text; $cfg.loeschen = $cbDel.Checked; $cfg.sichern = $cbBk.Checked
+    $cfg.ausschliessen = $tbEx.Text; $cfg.loeschen = $cbDel.Checked; $cfg.origAuch = $cbKeep.Checked; $cfg.quelleLoeschen = $cbDelSrc.Checked
     $cfg.sichernNach = $tbBk.Text.Trim(); $cfg.kompNach = $tbComp.Text.Trim(); $cfg.qp = [int]$numQP.Value; $cfg.preset = [string]$cbPreset.SelectedItem
     try { $cfg | ConvertTo-Json | Set-Content -LiteralPath $CfgFile -Encoding UTF8 } catch {}
 }
@@ -204,13 +204,14 @@ $btnStart.Add_Click({
     $sel = @($lv.Items | Where-Object { $_.Checked })
     if (-not $sel) { [void](Msg 'Keine Dateien ausgewählt.' 'Warning'); return }
     $comp = $tbComp.Text.Trim(); $bk = $tbBk.Text.Trim()
-    if (-not $comp) { [void](Msg 'Bitte einen Ordner für die komprimierten Dateien angeben.' 'Warning'); return }
-    if ($cbBk.Checked -and -not $bk) { [void](Msg 'Bitte einen Ordner für die Originale angeben.' 'Warning'); return }
-    if ($cbBk.Checked -and $bk.TrimEnd('\') -eq $comp.TrimEnd('\')) { [void](Msg 'Originale und komprimierte Dateien brauchen verschiedene Ordner.' 'Warning'); return }
-    if (-not $cbBk.Checked -and @($sel | Where-Object { $_.Tag.OnlyBackup })) { [void](Msg '"Nur sichern" braucht den Haken bei "Originale sichern nach".' 'Warning'); return }
+    $nComp  = @($sel | Where-Object { -not $_.Tag.OnlyBackup }).Count
+    $needBk = $cbKeep.Checked -or @($sel | Where-Object { $_.Tag.OnlyBackup }).Count -gt 0
+    if ($nComp -and -not $comp) { [void](Msg 'Bitte einen Ordner für die komprimierten Dateien angeben.' 'Warning'); return }
+    if ($needBk -and -not $bk) { [void](Msg 'Bitte einen Ordner für die Originale angeben.' 'Warning'); return }
+    if ($cbKeep.Checked -and $nComp -and $bk.TrimEnd('\') -eq $comp.TrimEnd('\')) { [void](Msg 'Originale und komprimierte Dateien brauchen verschiedene Ordner.' 'Warning'); return }
     $dupes = @($sel | Group-Object { $_.Tag.File.Name } | Where-Object Count -gt 1)
     if ($dupes) { [void](Msg ("Gleicher Dateiname mehrfach ausgewählt (alles landet in einem Ordner):`n`n" + (($dupes | ForEach-Object Name) -join "`n")) 'Warning'); return }
-    try { foreach ($d in @($comp) + @(if ($cbBk.Checked) { $bk })) { New-Item -ItemType Directory -Force -Path $d -ErrorAction Stop | Out-Null } }
+    try { foreach ($d in @(if ($nComp) { $comp }) + @(if ($needBk) { $bk })) { New-Item -ItemType Directory -Force -Path $d -ErrorAction Stop | Out-Null } }
     catch { [void](Msg "Zielordner nicht erreichbar:`n$($_.Exception.Message)" 'Error'); return }
 
     $del = @()
@@ -225,6 +226,12 @@ $btnStart.Add_Click({
             $del = @($ex | ForEach-Object { $_.Tag.File.FullName })
         }
     }
+    if ($cbDelSrc.Checked) {
+        $gb = ($sel | ForEach-Object { $_.Tag.File.Length } | Measure-Object -Sum).Sum / 1GB
+        $t = "Nach einem vollständigen Durchlauf werden die ausgewählten Videos ({0}, {1:N1} GB) ENDGÜLTIG von der Quelle gelöscht (kein Papierkorb), aber nur die, deren Kopie im Ziel per Prüfsumme bestätigt ist. Fehlgeschlagene bleiben auf der Quelle." -f $sel.Count, $gb
+        if ($nComp -and -not $cbKeep.Checked) { $t += "`n`nACHTUNG: Von {0} Videos wird nur die komprimierte Fassung behalten. Deren Original ist danach weg." -f $nComp }
+        if ((Msg ($t + "`n`nFortfahren?") 'Warning' 'YesNo') -ne 'Yes') { return }
+    }
 
     $jobs = New-Object Collections.ArrayList
     foreach ($it in $sel) {
@@ -237,7 +244,7 @@ $btnStart.Add_Click({
     $script:S = [hashtable]::Synchronized(@{
         Jobs = $jobs; Log = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'
         TempDir = (Join-Path $App 'temp'); LogDir = (Join-Path $App 'logs')
-        Backup = $cbBk.Checked; BackupDir = $bk; CompDir = $comp; QP = [int]$numQP.Value; Preset = [string]$cbPreset.SelectedItem; MinMbps = 50
+        Backup = $cbKeep.Checked; BackupDir = $bk; DeleteVerified = $cbDelSrc.Checked; AppName = 'CamOffload'; CompDir = $comp; QP = [int]$numQP.Value; Preset = [string]$cbPreset.SelectedItem; MinMbps = 50
         DeleteList = $del; BatchSrc = $BatchSrc; BatchDst = $BatchDst; BatchState = $BatchState
         Pause = $false; Cancel = $false; Done = $false; TxtCopy = ''; TxtEnc = ''; TxtUp = ''
         BytesTotal = [double](($jobs | ForEach-Object { $_.Size } | Measure-Object -Sum).Sum); BytesDone = 0.0; BytesOut = 0.0; CountDone = 0; CountSkip = 0; CountFail = 0
