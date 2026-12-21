@@ -337,7 +337,28 @@ function Fail($job, $err) {
     $job.Failed = $true; $job.Status = 'FEHLER: ' + $msg
     Log "FEHLER bei $($job.Name): $msg"
     Remove-Quiet $job.Out; Remove-Quiet $job.Local
-    Add-Stat 'CountFail' 1
+    $consec = 0; $doPause = $false; $reason = ''
+    $rootGone = $false
+    $chkPaths = @($job.Src, $Temp)
+    if ($job.OnlyBackup -or $S.Backup) { $chkPaths += $S.BackupDir }
+    if (-not $job.OnlyBackup) { $chkPaths += $S.CompDir }
+    foreach ($p in $chkPaths) {
+        if (-not $p) { continue }
+        $r = [IO.Path]::GetPathRoot($p)
+        if ($r -and -not (Test-Path -LiteralPath $r -ErrorAction SilentlyContinue)) { $rootGone = $true; break }
+    }
+    [Threading.Monitor]::Enter($S.SyncRoot)
+    try {
+        $S['CountFail'] += 1
+        $S['ConsecFail'] += 1
+        $consec = $S['ConsecFail']
+        if (-not $S['Pause'] -and ($rootGone -or $consec -ge 2)) {
+            $S['Pause'] = $true
+            $doPause = $true
+            $reason = if ($rootGone) { 'Laufwerk/Pfad nicht mehr erreichbar' } else { "$consec Fehler in Folge" }
+        }
+    } finally { [Threading.Monitor]::Exit($S.SyncRoot) }
+    if ($doPause) { Log "Auto-Pause: $reason. Laufende Vorgänge werden sauber beendet." }
 }
 
 # Trägt die Datei in die Liste eines Stapel-Skripts ein, damit es sie nicht noch mal komprimiert.
@@ -461,6 +482,7 @@ function Finish($job) {
     $how = if ($job.OnlyBackup) { 'gesichert' } elseif ($job.Mode -eq 'komprimiert') { 'komprimiert' } else { "kopiert ($($job.Grund))" }
     $job.Status = 'fertig: {0}  {1} -> {2}  (geprüft)' -f $how, (GB $job.Size), (GB $job.OutBytes)
     Add-Stat 'BytesDone' $job.Size; Add-Stat 'BytesOut' $job.OutBytes; Add-Stat 'CountDone' 1
+    [Threading.Monitor]::Enter($S.SyncRoot); try { $S['ConsecFail'] = 0 } finally { [Threading.Monitor]::Exit($S.SyncRoot) }
     Log ('{0}: {1}, {2} -> {3} in {4}, Prüfsumme ok' -f $job.Name, $how, (GB $job.Size), (GB $job.OutBytes), (Fmt-Dur ((Get-Date) - $job.T0).TotalSeconds))
 }
 try {
@@ -626,7 +648,7 @@ foreach ($job in $S.Jobs) {
     if ([IO.File]::Exists($target)) { $job.Status = 'schon vorhanden, übersprungen'; $job.Done = $true; $job.Skipped = $true; $S.CountSkip++; $S.BytesDone += $job.Size; continue }
     $job.Status = 'wartet'; [void]$work.Add($job)
 }
-$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0; $S.UpStarted = $false
+$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0; $S.UpStarted = $false; $S.ConsecFail = 0
 if ($S.TempoFile -and (Test-Path -LiteralPath $S.TempoFile)) { try { (Get-Content -LiteralPath $S.TempoFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $S.Tempo[$_.Name] = [double]$_.Value } } catch {} }
 
 # Bei balanced/speed skaliert AMF mit 2 parallelen Streams (~128 fps statt ~110 fps); quality bleibt bei 1 Stream (~61 fps).
