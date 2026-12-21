@@ -13,14 +13,18 @@ if (Test-Path -LiteralPath $LocalCfg) { . $LocalCfg }
 
 $cfg = @{ quelle = ''; ausschliessen = '*.LRF'; loeschen = $false; origAuch = $false; quelleLoeschen = $false; sichernNach = $BatchSrc; kompNach = $BatchDst; qp = 33; preset = 'balanced'; design = 'System' }
 if (Test-Path $CfgFile) { try { (Get-Content $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } } catch {} }
-if (-not $cfg.quelle -or -not (Test-Path $cfg.quelle)) {
+if (-not $cfg.quelle -or -not (Test-Path -LiteralPath $cfg.quelle -ErrorAction SilentlyContinue)) {
     $cam = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.FileSystemLabel -match 'OsmoAction|SD_Card|DJI' } | Select-Object -First 1
     if ($cam) { $cfg.quelle = "$($cam.DriveLetter):\" }
 }
 
 function Auto-Comp($s) {
     $s = $s.Trim().TrimEnd('\')
-    if ($s -match '\\DJI Action 5 Pro(\\|$)') { return ($s -replace '\\DJI Action 5 Pro(\\|$)', '\DJI Action 5 Pro (komprimiert)$1') }
+    $root = $BatchSrc.Trim().TrimEnd('\')
+    $dst  = $BatchDst.Trim().TrimEnd('\')
+    if ($root -and $dst -and $root -ine $dst -and ($s -ieq $root -or $s.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase))) {
+        return $dst + $s.Substring($root.Length)
+    }
     $null
 }
 
@@ -473,7 +477,7 @@ $btnStart.Add_Click({
 $btnPause.Add_Click({
     $script:S.Pause = -not $script:S.Pause
     $btnPause.Content = $(if ($script:S.Pause) { 'Weiter' } else { 'Pause' })
-    $tbLog.AppendText($(if ($script:S.Pause) { "Pause angefordert: das aktuelle Video wird noch fertig gemacht.`r`n" } else { "Pause aufgehoben.`r`n" }))
+    $tbLog.AppendText($(if ($script:S.Pause) { "Pause angefordert: die laufenden Videos werden noch fertig gemacht.`r`n" } else { "Pause aufgehoben.`r`n" }))
     $tbLog.ScrollToEnd()
 })
 $btnCancel.Add_Click({

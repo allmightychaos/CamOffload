@@ -10,7 +10,7 @@
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)](#requirements)
 [![Encoder](https://img.shields.io/badge/encoder-AMD%20AMF%20HEVC-ED1C24?logo=amd&logoColor=white)](#encoding-pipeline)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 [Features](#features) •
 [Quick start](#quick-start) •
@@ -43,13 +43,13 @@ No installer, no runtime, no dependencies beyond FFmpeg: two PowerShell scripts 
 
 ## Features
 
-|  |  |
+| Feature | Description |
 |---|---|
 | **Three-stage pipeline** | Reading from the camera, GPU encoding (up to 2 concurrent streams on `balanced`/`speed`) and writing to the destination each run concurrently, with double-buffered copy/SHA-256 I/O. |
 | **Adaptive order** | Simulates the full pipeline to pick the fastest clip order (pyramid / ramp-LPT-tail / ascending), keeps the GPU fed via runway-based prefetching, and interleaves backup-only files in between (`tempo.json`, local only, no file names). |
 | **Per-file actions** | `komprimieren` (compressed copy; original optionally backed up too) or `nur sichern` (original only, e.g. for Gyroflow). |
 | **Pattern exclusion** | `*.LRF;*.JPG` style filters, with optional deletion from the card after a complete run. |
-| **Pause & resume** | Pause after the current clip, cancel instantly, resume later – finished files are skipped. |
+| **Pause & resume** | Pause after the currently running clip(s), cancel instantly, resume later – finished files are skipped. |
 | **Verified output** | Frame count must match and the result must be smaller, otherwise the original is kept. Every written file is read back from the destination and checked by SHA-256. |
 | **Safe card cleanup** | Optionally delete finished clips from the card, only after their copy at the destination passed the checksum. |
 | **Smart passthrough** | Low-bitrate (< 50 Mbit/s) and already edited clips are copied 1:1. |
@@ -191,8 +191,7 @@ Not out of the box. Swap the <code>hevc_amf</code> call in <code>worker.ps1</cod
 <details>
 <summary><b>Is anything on the camera modified?</b></summary>
 <br>
-No. The source is read-only, unless you explicitly enable deletion of excluded files – and even then
-only after a complete run and a confirmation prompt.
+No. The source is read-only unless you explicitly enable deletion of excluded files or verified finished clips – and even then only after a complete run and a confirmation prompt.
 </details>
 
 ## Limitations
@@ -202,8 +201,8 @@ only after a complete run and a confirmation prompt.
   source detection also looks for DJI volume labels – other cameras can be selected manually.
 - AMD GPUs only (`hevc_amf`); see the FAQ for NVIDIA / Intel.
 - German UI.
-- Default destinations and the state file of a separate batch script are hard-coded at the top of
-  `CamOffload.ps1`.
+- Default paths live at the top of `CamOffload.ps1` and can be overridden in a gitignored `lokal.ps1`
+  (the optional batch state file `$BatchState` is disabled by default).
 
 ## Project layout
 
@@ -235,9 +234,11 @@ Built on the shoulders of
 [LosslessCut](https://github.com/mifi/lossless-cut) ·
 [Gyroflow](https://gyroflow.xyz/)
 
+Special thanks to everyone who builds, documents, and maintains open-source video tooling, and to anyone who tests, reports issues, or shares ideas for CamOffload.
+
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [GNU General Public License v3.0 (or later)](LICENSE).
 
 <div align="center">
 <sub>Not affiliated with DJI or AMD.</sub>
