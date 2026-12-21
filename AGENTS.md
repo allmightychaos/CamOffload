@@ -8,7 +8,7 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
 - `ui/window.xaml`, `ui/styles.xaml` – layout and control styles. Theme colours: `Set-Theme` in `CamOffload.ps1`.
 - `worker.ps1` – copy → encode → upload pipeline, started by the GUI on every Start.
 - `build/Launcher.cs` – tiny `.exe` launcher (no console). `build/make_icon.ps1` – regenerates `CamOffload.ico`.
-- Runtime (gitignored): `einstellungen.json`, `lokal.ps1`, `logs/`, `temp/`, `*.exe`.
+- Runtime (gitignored): `einstellungen.json`, `tempo.json`, `lokal.ps1`, `logs/`, `temp/`, `*.exe`.
 
 ## Setup
 
@@ -44,4 +44,4 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
 - Never delete or modify files on the camera/SD card or the backup destination unless the user asks.
 - Keep `-bf 0` and do not add `-hwaccel_output_format` (causes corrupted frames on AMF).
 - `.ps1` files must stay UTF-8 **with BOM** (German umlauts in PowerShell 5.1).
-- Do not commit `einstellungen.json`, `lokal.ps1`, `logs/`, `temp/` or `*.exe`.
+- Do not commit `einstellungen.json`, `tempo.json`, `lokal.ps1`, `logs/`, `temp/` or `*.exe`.

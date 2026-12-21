@@ -46,6 +46,7 @@ No installer, no runtime, no dependencies beyond FFmpeg: two PowerShell scripts 
 |  |  |
 |---|---|
 | **Three-stage pipeline** | Reading from the camera, GPU encoding and writing to the destination each run in their own thread. |
+| **Adaptive order** | Keeps one clip ready for the GPU and fetches backup-only files in between. Uses drive and GPU speeds measured on your machine (`tempo.json`, local only, no file names). |
 | **Per-file actions** | `komprimieren` (compressed copy; original optionally backed up too) or `nur sichern` (original only, e.g. for Gyroflow). |
 | **Pattern exclusion** | `*.LRF;*.JPG` style filters, with optional deletion from the card after a complete run. |
 | **Pause & resume** | Pause after the current clip, cancel instantly, resume later – finished files are skipped. |
@@ -152,7 +153,8 @@ Task Manager shows ~60–80 % *Video Encode* load at ~40–50 W. That is expecte
 ## Configuration
 
 Defaults live at the top of `CamOffload.ps1`. To override them without touching tracked files, set the same
-variables in a `lokal.ps1` next to it (gitignored). The last used values are saved to `einstellungen.json`.
+variables in a `lokal.ps1` next to it (gitignored). The last used values are saved to `einstellungen.json`,
+measured speeds to `tempo.json` (delete it to start over).
 
 | Setting | Default | Where |
 |---|---|---|

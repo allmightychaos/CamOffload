@@ -458,7 +458,7 @@ $btnStart.Add_Click({
     Save-Cfg
     $script:S = [hashtable]::Synchronized(@{
         Jobs = $jobs; Log = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'
-        TempDir = $TempDir; LogDir = (Join-Path $App 'logs')
+        TempDir = $TempDir; LogDir = (Join-Path $App 'logs'); TempoFile = (Join-Path $App 'tempo.json')
         Backup = [bool]$cbKeep.IsChecked; BackupDir = $bk; DeleteVerified = [bool]$cbDelSrc.IsChecked; AppName = 'CamOffload'; CompDir = $comp; QP = [int]$cbQP.SelectedItem; Preset = [string]$cbPreset.SelectedItem; MinMbps = 50
         DeleteList = $del; BatchSrc = $BatchSrc; BatchDst = $BatchDst; BatchState = $BatchState
         Pause = $false; Cancel = $false; Done = $false; TxtCopy = ''; TxtEnc = ''; TxtUp = ''

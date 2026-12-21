@@ -23,6 +23,13 @@ function Dur($p) { ToD ((& ffprobe -v error -show_entries format=duration -of cs
 function Set-Times($path, $job) { $i = [IO.FileInfo]$path; $i.CreationTime = $job.CT; $i.LastWriteTime = $job.WT }
 function Remove-Quiet($p) { if ($p) { try { [IO.File]::Delete($p) } catch {} } }
 function Add-Stat($k, $v) { [Threading.Monitor]::Enter($S.SyncRoot); try { $S[$k] += $v } finally { [Threading.Monitor]::Exit($S.SyncRoot) } }
+# Tempo in MB/s je Laufwerk bzw. GPU-Preset. Gleitender Mittelwert, bleibt nur lokal in tempo.json (keine Dateinamen).
+function Speed($key, $default) { $v = $S.Tempo[$key]; if ($v) { [double]$v } else { [double]$default } }
+function Add-Speed($key, $bytes, $secs) {
+    if ($bytes -lt 50MB -or $secs -le 0) { return }
+    $v = $bytes / 1MB / $secs; $old = $S.Tempo[$key]
+    $S.Tempo[$key] = [math]::Round($(if ($old) { 0.7 * $old + 0.3 * $v } else { $v }), 1)
+}
 function Hex($sha) { [BitConverter]::ToString($sha.Hash) -replace '-', '' }
 
 function Show-Progress($stage, $job, $what, $done, $total) {
@@ -109,22 +116,56 @@ $fetchCode = @'
 function Fetch($job) {
     $job.T0 = Get-Date
     $job.Local = Join-Path $Temp ('{0:0000}_{1}' -f $job.Index, $job.Name)
+    $job.InTemp = $true; $job.NeedOut = -not $job.OnlyBackup
     $job.Status = 'wird geholt'
-    $job.SrcHash = Copy-WithProgress $job.Src $job.Local 'TxtCopy' $job 'holen' $true
-    $job.Status = 'geholt, wartet auf GPU'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { $job.SrcHash = Copy-WithProgress $job.Src $job.Local 'TxtCopy' $job 'holen' $true }
+    catch { $job.InTemp = $false; throw }
+    Add-Speed ('holen ' + [IO.Path]::GetPathRoot($job.Src)) $job.Size $sw.Elapsed.TotalSeconds
+    Add-Stat 'BusyCopy' $sw.Elapsed.TotalSeconds
+}
+# Passt die Datei (und ihr Encode) noch auf die lokale Platte? Ist dort nichts von uns, wird es immer versucht.
+function Has-Room($job) {
+    $mine = @($S.Work | Where-Object { $_.InTemp -and -not $_.Done -and -not $_.Failed })
+    if (-not $mine) { return $true }
+    try { $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Temp))).AvailableFreeSpace } catch { return $true }
+    foreach ($m in $mine) { if ($m.NeedOut) { $free -= $m.Size } }
+    ($free - $job.Size * $(if ($job.OnlyBackup) { 1 } else { 2 })) -gt 5GB
+}
+# Wählt die nächste Datei: Zuerst muss die GPU ein Video in Reserve haben, dazwischen kommen "nur sichern"-Dateien dran.
+# Gibt $null zurück, wenn gerade genug vorgeholt ist.
+function Next-Job($toEnc, $toBk) {
+    $q = $S.EncQ.Count; $up = $S.UpQ.Count
+    $encOk = $toEnc.Count -gt 0 -and $q -lt 2 -and $up -lt 4
+    if ($encOk -and $q -eq 0) { return $toEnc[0] }
+    if ($toBk.Count -gt 0 -and $up -lt 2) {
+        if ($toEnc.Count -eq 0) { return $toBk[0] }
+        # So lange ist die GPU noch versorgt. In dieser Zeit müssen die Sicherung und das nächste Video geholt sein.
+        $read = $S.ReadSpeed * 1MB
+        $left = [double]$S.EncLeft; foreach ($x in $S.EncQ.ToArray()) { $left += $x.Size / ($S.GpuSpeed * 1MB) }
+        $fit = $toBk | Where-Object { ($_.Size + $toEnc[0].Size) / $read -le $left } | Sort-Object { $_.Size } -Descending | Select-Object -First 1
+        if ($fit) { return $fit }
+        if (-not $encOk) { return ($toBk | Sort-Object { $_.Size } | Select-Object -First 1) }
+    }
+    if ($encOk) { return $toEnc[0] }
+    $null
 }
 try {
-    foreach ($job in $S.Work) {
-        while ($true) {
-            if ($S.Cancel -or $S.EncDone) { return }
-            # höchstens 2 Dateien im Voraus holen, damit die lokale Platte nicht vollläuft
-            if ($S.Pause -or $S.EncQ.Count -ge 2 -or $S.UpQ.Count -ge 2) { Start-Sleep -Milliseconds 300; continue }
-            try { Fetch $job; $S.EncQ.Enqueue($job); break }
-            catch {
-                if ($_.Exception.Message -eq 'PAUSE') { Remove-Quiet $job.Local; $job.Status = 'wartet'; continue }
-                Fail $job $_; break
-            }
+    $toEnc = New-Object Collections.ArrayList; $toBk = New-Object Collections.ArrayList
+    foreach ($job in $S.Work) { if ($job.OnlyBackup) { [void]$toBk.Add($job) } else { [void]$toEnc.Add($job) } }
+    while ($toEnc.Count + $toBk.Count -gt 0) {
+        if ($S.Cancel -or $S.EncDone) { return }
+        $job = if ($S.Pause) { $null } else { Next-Job $toEnc $toBk }
+        if (-not $job -or -not (Has-Room $job)) { Start-Sleep -Milliseconds 300; continue }
+        try {
+            Fetch $job
+            if ($job.OnlyBackup) { $job.Status = 'geholt, wartet auf Upload'; $S.UpQ.Enqueue($job) }
+            else { $job.Status = 'geholt, wartet auf GPU'; $S.EncQ.Enqueue($job) }
+        } catch {
+            if ($_.Exception.Message -eq 'PAUSE') { Remove-Quiet $job.Local; $job.Status = 'wartet'; continue }
+            Fail $job $_
         }
+        if ($job.OnlyBackup) { $toBk.Remove($job) } else { $toEnc.Remove($job) }
     }
 } catch {} finally { $S.TxtCopy = ''; $S.FetchDone = $true }
 '@
@@ -143,6 +184,7 @@ function Upload-Verified($from, $dir, $job, $expect) {
 }
 function Finish($job) {
     $job.Status = 'wird hochgeladen'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     if ($job.OnlyBackup -or $S.Backup) { [void](Upload-Verified $job.Local $S.BackupDir $job $job.SrcHash) }
     if ($job.OnlyBackup) { $job.OutBytes = $job.Size }
     else {
@@ -151,6 +193,9 @@ function Finish($job) {
         $job.OutBytes = ([IO.FileInfo]$t).Length
         Record-Batch $job
     }
+    $sent = $job.OutBytes; if (-not $job.OnlyBackup -and $S.Backup) { $sent += $job.Size }
+    Add-Speed ('ziel ' + [IO.Path]::GetPathRoot($(if ($job.OnlyBackup) { $S.BackupDir } else { $S.CompDir }))) $sent $sw.Elapsed.TotalSeconds
+    Add-Stat 'BusyUp' $sw.Elapsed.TotalSeconds
     Remove-Quiet $job.Out; Remove-Quiet $job.Local
     $job.Verified = $true; $job.Done = $true
     $how = if ($job.OnlyBackup) { 'gesichert' } elseif ($job.Mode -eq 'komprimiert') { 'komprimiert' } else { "kopiert ($($job.Grund))" }
@@ -163,7 +208,7 @@ try {
         if ($S.Cancel) { return }
         $job = $null
         if ($S.UpQ.TryDequeue([ref]$job)) { try { Finish $job } catch { Fail $job $_ } }
-        elseif ($S.EncDone -and $S.UpQ.IsEmpty) { return }
+        elseif ($S.EncDone -and $S.FetchDone -and $S.UpQ.IsEmpty) { return }
         else { Start-Sleep -Milliseconds 200 }
     }
 } catch {} finally { $S.TxtUp = '' }
@@ -184,6 +229,7 @@ function Poll-Encode {
         if ($us -match '^\d+$' -and $e.Dur -gt 0) {
             $pos = [double]$us / 1e6; $pct = [math]::Min(100, 100 * $pos / $e.Dur)
             $eta = if ($sp -gt 0) { ($e.Dur - $pos) / $sp } else { 0 }
+            if ($sp -gt 0) { $S.EncLeft = $eta }
             $e.Job.Status = 'wird komprimiert {0:N0} %' -f $pct
             $S.TxtEnc = "{0}`t{1:N2}x`t{2:N0} %`tnoch {3}" -f $e.Job.Name, $sp, $pct, (Fmt-Dur $eta)
         }
@@ -192,7 +238,6 @@ function Poll-Encode {
 
 function Start-Work($job) {
     $job.Result = $job.Local; $job.Mode = 'kopiert'; $job.Grund = ''
-    if ($job.OnlyBackup) { $job.Grund = 'nur sichern'; return }
     $encode = $false; $dur = 0
     try {
         $j = ((& ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,r_frame_rate -show_entries format=duration,bit_rate:format_tags=encoder -of json $job.Local) -join '') | ConvertFrom-Json
@@ -216,7 +261,8 @@ function Start-Work($job) {
     $psi.EnvironmentVariables['FFREPORT'] = 'file=' + ((Join-Path $S.LogDir ([IO.Path]::GetFileNameWithoutExtension($job.Name) + '.log')) -replace '\\', '/' -replace ':', '\:') + ':level=16'
     $proc = [Diagnostics.Process]::Start($psi)
     try { $proc.PriorityClass = 'AboveNormal' } catch {}
-    $script:enc = @{ Proc = $proc; Job = $job; Prog = $prog; Dur = $dur }
+    $script:enc = @{ Proc = $proc; Job = $job; Prog = $prog; Dur = $dur; SW = [Diagnostics.Stopwatch]::StartNew() }
+    $S.EncLeft = $job.Size / ($S.GpuSpeed * 1MB)
     $job.Status = 'wird komprimiert 0 %'
 }
 
@@ -228,13 +274,18 @@ function Wait-Work($job) {
         Poll-Encode
     }
     $e.Proc.WaitForExit()
-    $script:enc = $null; $S.TxtEnc = ''
+    $script:enc = $null; $S.TxtEnc = ''; $S.EncLeft = 0
+    Add-Stat 'BusyEnc' $e.SW.Elapsed.TotalSeconds
     Remove-Quiet $e.Prog
     if ($e.Proc.ExitCode -ne 0) { throw "ffmpeg Exitcode $($e.Proc.ExitCode) (Log in logs\)" }
     $fi = Frames $job.Local; $fo = Frames $job.Out
     $ok = if ($fi -gt 0 -and $fo -gt 0) { $fi -eq $fo } else { [math]::Abs((Dur $job.Out) - $e.Dur) -lt 0.1 }
     if (-not $ok) { throw "Frame-Anzahl stimmt nicht ($fo statt $fi)" }
-    if (([IO.FileInfo]$job.Out).Length -lt $job.Size) { $job.Result = $job.Out; $job.Mode = 'komprimiert' }
+    Add-Speed ('gpu ' + $S.Preset) $job.Size $e.SW.Elapsed.TotalSeconds
+    if (([IO.FileInfo]$job.Out).Length -lt $job.Size) {
+        $job.Result = $job.Out; $job.Mode = 'komprimiert'
+        if (-not $S.Backup) { Remove-Quiet $job.Local }   # Platz schaffen, hochgeladen wird nur der Encode
+    }
     else { $job.Grund = 'Encode nicht kleiner'; Remove-Quiet $job.Out }
 }
 
@@ -250,6 +301,24 @@ function Verify-Existing($job) {
     if ($job.OnlyBackup -or $S.Backup -or -not [IO.File]::Exists($c)) { return $false }   # Original sollte gesichert sein, ist es aber nicht
     $fi = Frames $job.Src; $fo = Frames $c
     return ($fi -gt 0 -and $fi -eq $fo)
+}
+
+# Bringt die Videos zum Komprimieren in die Reihenfolge mit der kürzesten geschätzten Dauer.
+# Kandidaten: wie ausgewählt und zwei nach der Johnson-Regel (auf drei Stufen erweitert, "CDS-Verfahren").
+function Sort-Work($jobs, $read, $gpu, $dest) {
+    $items = @(foreach ($j in $jobs) {
+        $mb = $j.Size / 1MB; $out = 0.7 * $mb; if ($S.Backup) { $out += $mb }
+        [pscustomobject]@{ Job = $j; F = $mb / $read; G = $mb / $gpu; U = $out / $dest }
+    })
+    if ($items.Count -lt 2) { return $jobs }
+    function Johnson($a, $b) { @($items | Where-Object { (& $a) -lt (& $b) } | Sort-Object { & $a }) + @($items | Where-Object { (& $a) -ge (& $b) } | Sort-Object { & $b } -Descending) }
+    $best = $null; $bestT = [double]::MaxValue
+    foreach ($c in @($items), (Johnson { $_.F } { $_.U }), (Johnson { $_.F + $_.G } { $_.G + $_.U })) {
+        $f = 0.0; $g = 0.0; $u = 0.0
+        foreach ($x in $c) { $f += $x.F; $g = [math]::Max($g, $f) + $x.G; $u = [math]::Max($u, $g) + $x.U }
+        if ($u -lt $bestT - 1) { $bestT = $u; $best = $c }
+    }
+    $best | ForEach-Object { $_.Job }
 }
 
 function New-Stage($code) {
@@ -272,7 +341,14 @@ foreach ($job in $S.Jobs) {
     if ([IO.File]::Exists($target)) { $job.Status = 'schon vorhanden, übersprungen'; $job.Done = $true; $job.Skipped = $true; $S.CountSkip++; $S.BytesDone += $job.Size; continue }
     $job.Status = 'wartet'; [void]$work.Add($job)
 }
-$S.Work = $work
+$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0
+if ($S.TempoFile -and (Test-Path -LiteralPath $S.TempoFile)) { try { (Get-Content -LiteralPath $S.TempoFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $S.Tempo[$_.Name] = [double]$_.Value } } catch {} }
+# Startwerte gelten nur, bis der erste Durchlauf gemessen ist
+$S.ReadSpeed = if ($work.Count) { Speed ('holen ' + [IO.Path]::GetPathRoot($work[0].Src)) 90 } else { 90 }
+$S.GpuSpeed  = Speed ('gpu ' + $S.Preset) 22
+$destSpeed   = if ($S.CompDir) { Speed ('ziel ' + [IO.Path]::GetPathRoot($S.CompDir)) 30 } else { 30 }
+$S.Work = @(Sort-Work @($work | Where-Object { -not $_.OnlyBackup }) $S.ReadSpeed $S.GpuSpeed $destSpeed) + @($work | Where-Object { $_.OnlyBackup })
+$swAll = [Diagnostics.Stopwatch]::StartNew()
 $S.EncQ = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
 $S.UpQ  = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
 $S.FetchDone = $false; $S.EncDone = $false
@@ -291,7 +367,7 @@ try {
         }
         if ($job.Failed) { continue }
         try {
-            Start-Work $job; Wait-Work $job
+            Start-Work $job; Wait-Work $job; $job.NeedOut = $false
             $job.Status = 'wartet auf Upload'; $S.UpQ.Enqueue($job)
         } catch { Fail $job $_ }
     }
@@ -313,6 +389,8 @@ foreach ($j in $work) { if (-not $j.Done -and -not $j.Failed) { $j.Status = if (
 Start-Sleep -Milliseconds 300
 Get-ChildItem -LiteralPath $Temp -File -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Quiet $_.FullName }
 $S.TxtCopy = ''; $S.TxtEnc = ''; $S.TxtUp = ''
+if ($S.TempoFile -and $S.Tempo.Count) { try { $S.Tempo | ConvertTo-Json | Set-Content -LiteralPath $S.TempoFile -Encoding UTF8 } catch {} }
+if ($S.CountDone) { $all = $swAll.Elapsed.TotalSeconds; Log ('Dauer {0}. Ausgelastet: Holen {1:N0} %, GPU {2:N0} %, Hochladen {3:N0} %' -f (Fmt-Dur $all), (100 * $S.BusyCopy / $all), (100 * $S.BusyEnc / $all), (100 * $S.BusyUp / $all)) }
 
 $completed = -not $cancelled -and -not $S.Pause
 if ($cancelled) { Log 'Abgebrochen. Angefangene Dateien werden beim nächsten Start neu gemacht.' }

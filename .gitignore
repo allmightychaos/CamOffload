@@ -1,5 +1,6 @@
 # Laufzeitdaten der App
 einstellungen.json
+tempo.json
 lokal.ps1
 logs/
 temp/
