@@ -1,0 +1,100 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CamOffload" Width="1060" Height="960" MinWidth="960" MinHeight="760" WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource Bg}" Foreground="{DynamicResource Text}" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
+  <Grid Margin="20,14,20,18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="*" MinHeight="140"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="104"/>
+    </Grid.RowDefinitions>
+
+    <Border Grid.Row="0" Style="{StaticResource CardBox}">
+      <StackPanel>
+        <DockPanel>
+          <ComboBox x:Name="cbTheme" DockPanel.Dock="Right" Width="110"/>
+          <TextBlock DockPanel.Dock="Right" Style="{StaticResource Hint}" Text="Design:" Margin="0,0,8,0"/>
+          <TextBlock Style="{StaticResource Head}" Text="1. Quelle (Kamera oder Karte)" VerticalAlignment="Center"/>
+        </DockPanel>
+        <DockPanel Margin="0,8,0,0">
+          <Button x:Name="btnFolder" Content="Ordner wählen…"/><Button x:Name="btnFiles" Content="Dateien wählen…" Margin="8,0,14,0"/>
+          <TextBlock x:Name="lblSrc" Style="{StaticResource Lbl}" Text="Noch nichts gewählt" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <DockPanel Margin="0,8,0,0">
+          <TextBlock Style="{StaticResource Lbl}" Text="Ausschließen:" Margin="0,0,10,0"/>
+          <TextBox x:Name="tbEx" Width="190"/><TextBlock Style="{StaticResource Hint}" Text="z. B. *.LRF;*.JPG" Margin="10,0,20,0"/>
+          <CheckBox x:Name="cbDel" Content="Ausgeschlossene Dateien nach dem Durchlauf von der Quelle löschen (endgültig)"/>
+        </DockPanel>
+      </StackPanel>
+    </Border>
+
+    <!-- Tag = bearbeitbar (während eines Durchlaufs False, sperrt die Häkchen) -->
+    <ListView x:Name="lv" Grid.Row="1" Margin="0,10,0,0" SelectionMode="Extended">
+      <ListView.ContextMenu>
+        <ContextMenu>
+          <MenuItem x:Name="miBk" Header="Nur sichern (Original, nicht komprimieren)"/>
+          <MenuItem x:Name="miComp" Header="Komprimieren"/>
+          <Separator Background="{DynamicResource CtlLine}" Margin="4"/>
+          <MenuItem x:Name="miOn" Header="Haken setzen"/>
+          <MenuItem x:Name="miOff" Header="Haken entfernen (wird nicht angefasst)"/>
+        </ContextMenu>
+      </ListView.ContextMenu>
+      <ListView.View><GridView>
+        <GridViewColumn Width="36"><GridViewColumn.CellTemplate><DataTemplate>
+          <CheckBox IsChecked="{Binding Checked}" IsEnabled="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListView}}"/>
+        </DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
+        <GridViewColumn Header="Datei" Width="250" DisplayMemberBinding="{Binding Name}"/>
+        <GridViewColumn Header="Ordner" Width="150" DisplayMemberBinding="{Binding Folder}"/>
+        <GridViewColumn Width="84"><GridViewColumn.Header><GridViewColumnHeader Content="Größe" HorizontalContentAlignment="Right"/></GridViewColumn.Header>
+          <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding SizeText}" HorizontalAlignment="Right"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
+        <GridViewColumn Header="Aktion" Width="110" DisplayMemberBinding="{Binding Action}"/>
+        <GridViewColumn Header="Status" Width="330" DisplayMemberBinding="{Binding Status}"/>
+      </GridView></ListView.View>
+    </ListView>
+
+    <DockPanel Grid.Row="2" Margin="0,8,0,10">
+      <Button x:Name="btnAll" DockPanel.Dock="Right" Content="Alle an" Margin="8,0,0,0"/>
+      <Button x:Name="btnComp" DockPanel.Dock="Right" Content="Markierte → komprimieren" Margin="8,0,0,0"/>
+      <Button x:Name="btnOnlyBk" DockPanel.Dock="Right" Content="Markierte → nur sichern"/>
+      <TextBlock x:Name="lblSum" Style="{StaticResource Hint}" TextTrimming="CharacterEllipsis"/>
+    </DockPanel>
+
+    <Border Grid.Row="3" Style="{StaticResource CardBox}">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="140"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock Style="{StaticResource Head}" Text="2. Ziel" Grid.ColumnSpan="3"/>
+        <TextBlock Grid.Row="1" Style="{StaticResource Lbl}" Text="Originale nach:" Margin="0,8,0,0"/>
+        <TextBox x:Name="tbBk" Grid.Row="1" Grid.Column="1" Margin="0,8,0,0"/><Button x:Name="btnBk" Grid.Row="1" Grid.Column="2" Content="…" Margin="8,8,0,0"/>
+        <TextBlock Grid.Row="2" Style="{StaticResource Lbl}" Text="Komprimiert nach:" Margin="0,8,0,0"/>
+        <TextBox x:Name="tbComp" Grid.Row="2" Grid.Column="1" Margin="0,8,0,0"/><Button x:Name="btnComp2" Grid.Row="2" Grid.Column="2" Content="…" Margin="8,8,0,0"/>
+        <WrapPanel Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,10,0,0">
+          <CheckBox x:Name="cbKeep" Content="Auch die Originale der komprimierten Dateien sichern" Margin="0,0,24,0"/>
+          <CheckBox x:Name="cbDelSrc" Content="Erledigte Videos nach Prüfung von der Quelle löschen (endgültig)"/>
+        </WrapPanel>
+      </Grid>
+    </Border>
+
+    <DockPanel Grid.Row="4" Margin="0,12,0,12">
+      <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Abbrechen" Width="110" Margin="8,0,0,0" IsEnabled="False"/>
+      <Button x:Name="btnPause" DockPanel.Dock="Right" Content="Pause" Width="110" Margin="8,0,0,0" IsEnabled="False"/>
+      <Button x:Name="btnStart" DockPanel.Dock="Right" Content="Start" Width="120" Style="{StaticResource AccentButton}"/>
+      <TextBlock Style="{StaticResource Lbl}" Text="QP:"/><ComboBox x:Name="cbQP" Width="70" Margin="8,0,18,0"/>
+      <TextBlock Style="{StaticResource Lbl}" Text="Preset:"/><ComboBox x:Name="cbPreset" Width="120" Margin="8,0,14,0"/>
+      <TextBlock Style="{StaticResource Hint}" Text="empfohlen: QP 33 + balanced"/>
+    </DockPanel>
+
+    <StackPanel Grid.Row="5">
+      <ProgressBar x:Name="pb" Maximum="1000"/>
+      <!-- Spalten: Schritt | Datei | Tätigkeit bzw. Tempo | % | Menge bzw. Restzeit -->
+      <Grid x:Name="gridProg" Margin="0,10,0,10">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="120"/><ColumnDefinition Width="270"/><ColumnDefinition Width="120"/><ColumnDefinition Width="50"/><ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="22"/><RowDefinition Height="22"/><RowDefinition Height="22"/></Grid.RowDefinitions>
+      </Grid>
+    </StackPanel>
+
+    <TextBox x:Name="tbLog" Grid.Row="6" Height="Auto" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+             VerticalContentAlignment="Stretch" Padding="8,6,2,6" FontFamily="Consolas" FontSize="12"/>
+  </Grid>
+</Window>

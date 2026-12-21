@@ -4,7 +4,8 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
 
 ## Files
 
-- `CamOffload.ps1` – WinForms GUI (PowerShell 5.1). Paths/defaults at the top.
+- `CamOffload.ps1` – WPF GUI (PowerShell 5.1). Paths/defaults at the top.
+- `ui/window.xaml`, `ui/styles.xaml` – layout and control styles. Theme colours: `Set-Theme` in `CamOffload.ps1`.
 - `worker.ps1` – copy → encode → upload pipeline, started by the GUI on every Start.
 - `build/Launcher.cs` – tiny `.exe` launcher (no console). `build/make_icon.ps1` – regenerates `CamOffload.ico`.
 - Runtime (gitignored): `einstellungen.json`, `lokal.ps1`, `logs/`, `temp/`, `*.exe`.
@@ -35,7 +36,7 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
    ```powershell
    powershell -NoProfile -STA -ExecutionPolicy Bypass -File CamOffload.ps1 -SelfTest
    ```
-   Prints `GUI OK -> …selftest.png`; delete `selftest.png` and any `einstellungen.json` it created.
+   Prints `GUI OK -> …selftest.png`; delete `selftest.png`. `-SelfTestDesign Hell|Dunkel` picks the theme.
 6. Optional desktop shortcut pointing to `CamOffload.exe` (working directory = repo folder).
 
 ## Rules

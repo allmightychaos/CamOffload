@@ -28,7 +28,7 @@ function Hex($sha) { [BitConverter]::ToString($sha.Hash) -replace '-', '' }
 function Show-Progress($stage, $job, $what, $done, $total) {
     if ($script:swCopy.ElapsedMilliseconds -lt 500) { return }
     $script:swCopy.Restart()
-    $S[$stage] = '{0}   {1}  {2:N0} %   ({3} von {4})' -f $job.Name, $what, (100.0 * $done / [math]::Max([double]1, [double]$total)), (GB $done), (GB $total)
+    $S[$stage] = "{0}`t{1}`t{2:N0} %`t{3:N2} / {4}" -f $job.Name, $what, (100.0 * $done / [math]::Max([double]1, [double]$total)), ($done / 1GB), (GB $total)
 }
 
 # Kopiert mit Fortschritt und rechnet dabei SHA256 der gelesenen Daten mit.
@@ -185,7 +185,7 @@ function Poll-Encode {
             $pos = [double]$us / 1e6; $pct = [math]::Min(100, 100 * $pos / $e.Dur)
             $eta = if ($sp -gt 0) { ($e.Dur - $pos) / $sp } else { 0 }
             $e.Job.Status = 'wird komprimiert {0:N0} %' -f $pct
-            $S.TxtEnc = '{0}   {1:N0} %   {2:N2}x   noch {3}' -f $e.Job.Name, $pct, $sp, (Fmt-Dur $eta)
+            $S.TxtEnc = "{0}`t{1:N2}x`t{2:N0} %`tnoch {3}" -f $e.Job.Name, $sp, $pct, (Fmt-Dur $eta)
         }
     } catch {}
 }
