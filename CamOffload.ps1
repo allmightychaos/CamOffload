@@ -130,11 +130,53 @@ function Load-Files($files, $base) {
     }
     $script:bulk = $false; $lv.EndUpdate(); Apply-Exclude
 }
+# Explorer-Dialog zur Ordnerwahl. Der alte FolderBrowserDialog lädt seinen Baum ständig neu und verwirft dabei Eingaben.
+$FolderDialogCode = @'
+using System;
+using System.Runtime.InteropServices;
+public static class FolderDialog {
+    [ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")] class Dlg { }
+    [ComImport, Guid("42F85136-DB7E-439C-85F1-E4075D135FC8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFileDialog {
+        [PreserveSig] int Show(IntPtr owner);
+        void SetFileTypes(uint n, IntPtr types); void SetFileTypeIndex(uint i); void GetFileTypeIndex(out uint i);
+        void Advise(IntPtr events, out uint cookie); void Unadvise(uint cookie);
+        void SetOptions(uint o); void GetOptions(out uint o);
+        void SetDefaultFolder(IShellItem i); void SetFolder(IShellItem i); void GetFolder(out IShellItem i); void GetCurrentSelection(out IShellItem i);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string s); void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string s);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string s); void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string s); void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string s);
+        void GetResult(out IShellItem i);
+    }
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem {
+        void BindToHandler(IntPtr bc, ref Guid bhid, ref Guid riid, out IntPtr ppv); void GetParent(out IShellItem p);
+        void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr bc, ref Guid riid, out IShellItem item);
+    // Gibt den gewählten Pfad zurück, null bei Abbruch.
+    public static string Pick(IntPtr owner, string title, string start) {
+        var d = (IFileDialog)new Dlg();
+        try {
+            uint o; d.GetOptions(out o); d.SetOptions(o | 0x20 | 0x40);   // PICKFOLDERS, FORCEFILESYSTEM
+            d.SetTitle(title);
+            if (!String.IsNullOrEmpty(start)) {
+                var iid = typeof(IShellItem).GUID; IShellItem s;
+                SHCreateItemFromParsingName(start, IntPtr.Zero, ref iid, out s); d.SetFolder(s);
+            }
+            int hr = d.Show(owner);
+            if (hr == unchecked((int)0x800704C7)) return null;            // abgebrochen
+            Marshal.ThrowExceptionForHR(hr);
+            IShellItem r; d.GetResult(out r); string p; r.GetDisplayName(0x80058000, out p); return p;
+        } finally { Marshal.ReleaseComObject(d); }
+    }
+}
+'@
 function Pick-Folder($desc, $start) {
-    $d = New-Object Windows.Forms.FolderBrowserDialog
-    $d.Description = $desc; $d.ShowNewFolderButton = $true
-    if ($start -and (Test-Path -LiteralPath $start)) { $d.SelectedPath = $start }
-    if ($d.ShowDialog($form) -eq 'OK') { $d.SelectedPath } else { $null }
+    if (-not ('FolderDialog' -as [type])) { Add-Type -TypeDefinition $FolderDialogCode }
+    # Den nächsten vorhandenen Ordner öffnen, falls der eingetragene noch nicht existiert
+    while ($start -and -not (Test-Path -LiteralPath $start)) { $start = Split-Path $start }
+    [FolderDialog]::Pick($form.Handle, $desc, $start)
 }
 function Load-Folder($path) {
     $files = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue |
