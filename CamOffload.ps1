@@ -426,8 +426,47 @@ $btnStart.Add_Click({
     if ([bool]$cbKeep.IsChecked -and $nComp -and $bk.TrimEnd('\') -eq $comp.TrimEnd('\')) { [void](Msg 'Originale und komprimierte Dateien brauchen verschiedene Ordner.' 'Warning'); return }
     $dupes = @($sel | Group-Object { $_.File.Name } | Where-Object Count -gt 1)
     if ($dupes) { [void](Msg ("Gleicher Dateiname mehrfach ausgewählt (alles landet in einem Ordner):`n`n" + (($dupes | ForEach-Object Name) -join "`n")) 'Warning'); return }
-    try { foreach ($d in @(if ($nComp) { $comp }) + @(if ($needBk) { $bk })) { New-Item -ItemType Directory -Force -Path $d -ErrorAction Stop | Out-Null } }
-    catch { [void](Msg "Zielordner nicht erreichbar:`n$($_.Exception.Message)" 'Error'); return }
+
+    # Vorab-Check: Quelle erreichbar?
+    $missing = @($sel | Where-Object { -not (Test-Path -LiteralPath $_.File.FullName -ErrorAction SilentlyContinue) })
+    if ($missing) {
+        $names = ($missing | Select-Object -First 10 | ForEach-Object { $_.File.FullName }) -join "`n"
+        if ($missing.Count -gt 10) { $names += "`n... und $($missing.Count - 10) weitere" }
+        [void](Msg ("{0} ausgewählte Datei(en) sind nicht erreichbar (Laufwerk getrennt?):`n`n{1}" -f $missing.Count, $names) 'Error'); return
+    }
+
+    try { foreach ($d in @($TempDir) + @(if ($nComp) { $comp }) + @(if ($needBk) { $bk })) { New-Item -ItemType Directory -Force -Path $d -ErrorAction Stop | Out-Null } }
+    catch { [void](Msg "Ordner nicht erreichbar:`n$($_.Exception.Message)" 'Error'); return }
+
+    # Vorab-Check: freier Speicherplatz auf TempDir und lokalen Ziellaufwerken (SMB-Pfade werden sicher übersprungen)
+    $getFree = { param($p) try { $r = [IO.Path]::GetPathRoot($p); if ($r -and $r -match '^[A-Za-z]:\\$') { (New-Object IO.DriveInfo $r).AvailableFreeSpace } else { $null } } catch { $null } }
+    $spaceWarns = @()
+    $tempFree = & $getFree $TempDir
+    $maxJob = $sel | Sort-Object { $_.File.Length * $(if ($_.OnlyBackup) { 1 } else { 2 }) } -Descending | Select-Object -First 1
+    $tempNeed = if ($maxJob) { [double]$maxJob.File.Length * $(if ($maxJob.OnlyBackup) { 1 } else { 2 }) + 5GB } else { 0 }
+    if ($null -ne $tempFree -and $tempFree -lt $tempNeed) {
+        $spaceWarns += ('Temp-Ordner ({0}): {1:N1} GB frei, empfohlen für größte Datei mind. {2:N1} GB.' -f $TempDir, ($tempFree / 1GB), ($tempNeed / 1GB))
+    }
+    $destNeed = @{}
+    foreach ($s in $sel) {
+        if ($s.OnlyBackup -or [bool]$cbKeep.IsChecked) {
+            $rk = ([IO.Path]::GetPathRoot($bk)).ToUpperInvariant()
+            if ($rk -match '^[A-Z]:\\$') { $destNeed[$rk] = [double]$destNeed[$rk] + $s.File.Length }
+        }
+        if (-not $s.OnlyBackup) {
+            $rk = ([IO.Path]::GetPathRoot($comp)).ToUpperInvariant()
+            if ($rk -match '^[A-Z]:\\$') { $destNeed[$rk] = [double]$destNeed[$rk] + ($s.File.Length * 0.75) }
+        }
+    }
+    foreach ($rk in $destNeed.Keys) {
+        $df = & $getFree $rk
+        if ($null -ne $df -and $df -lt $destNeed[$rk]) {
+            $spaceWarns += ('Ziel {0}: {1:N1} GB frei, geschätzter Bedarf ca. {2:N1} GB.' -f $rk, ($df / 1GB), ($destNeed[$rk] / 1GB))
+        }
+    }
+    if ($spaceWarns) {
+        if ((Msg ("Speicherplatz-Warnung:`n`n" + ($spaceWarns -join "`n") + "`n`nTrotzdem starten?") 'Warning' 'YesNo') -ne 'Yes') { return }
+    }
 
     $del = @()
     if ([bool]$cbDel.IsChecked) {
