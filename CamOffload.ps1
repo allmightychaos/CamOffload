@@ -8,6 +8,9 @@ $CfgFile  = Join-Path $App 'einstellungen.json'
 $BatchSrc = 'D:\Videos\Camera'
 $BatchDst = 'D:\Videos\Camera (compressed)'
 $BatchState = ''   # optional: JSONL-Liste eines separaten Stapel-Skripts, leer = aus
+$TempDir  = Join-Path $App 'temp'   # Zwischendateien, am besten auf einer schnellen SSD
+$LocalCfg = Join-Path $App 'lokal.ps1'   # optional: eigene Werte für die Variablen oben, nicht in git
+if (Test-Path -LiteralPath $LocalCfg) { . $LocalCfg }
 
 $cfg = @{ quelle = ''; ausschliessen = '*.LRF'; loeschen = $false; origAuch = $false; quelleLoeschen = $false; sichernNach = $BatchSrc; kompNach = $BatchDst; qp = 33; preset = 'balanced' }
 if (Test-Path $CfgFile) { try { (Get-Content $CfgFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } } catch {} }
@@ -243,7 +246,7 @@ $btnStart.Add_Click({
     Save-Cfg
     $script:S = [hashtable]::Synchronized(@{
         Jobs = $jobs; Log = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'
-        TempDir = (Join-Path $App 'temp'); LogDir = (Join-Path $App 'logs')
+        TempDir = $TempDir; LogDir = (Join-Path $App 'logs')
         Backup = $cbKeep.Checked; BackupDir = $bk; DeleteVerified = $cbDelSrc.Checked; AppName = 'CamOffload'; CompDir = $comp; QP = [int]$numQP.Value; Preset = [string]$cbPreset.SelectedItem; MinMbps = 50
         DeleteList = $del; BatchSrc = $BatchSrc; BatchDst = $BatchDst; BatchState = $BatchState
         Pause = $false; Cancel = $false; Done = $false; TxtCopy = ''; TxtEnc = ''; TxtUp = ''

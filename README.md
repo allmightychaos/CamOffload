@@ -151,12 +151,14 @@ Task Manager shows ~60–80 % *Video Encode* load at ~40–50 W. That is expecte
 
 ## Configuration
 
-Defaults live at the top of `CamOffload.ps1`; the last used values are saved to `einstellungen.json`.
+Defaults live at the top of `CamOffload.ps1`. To override them without touching tracked files, set the same
+variables in a `lokal.ps1` next to it (gitignored). The last used values are saved to `einstellungen.json`.
 
 | Setting | Default | Where |
 |---|---|---|
 | Backup destination | `$BatchSrc` | top of `CamOffload.ps1` |
 | Compressed destination | `$BatchDst` (auto-derived from backup path) | top of `CamOffload.ps1` |
+| Temp folder (emptied on every run) | `$TempDir` (`temp\` in the app folder) | top of `CamOffload.ps1` |
 | Exclusion pattern | `*.LRF` | GUI |
 | QP / preset | `33` / `balanced` | GUI |
 | Passthrough threshold | `50` Mbit/s | `MinMbps` in `CamOffload.ps1` |

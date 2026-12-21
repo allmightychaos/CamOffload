@@ -7,7 +7,7 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
 - `CamOffload.ps1` – WinForms GUI (PowerShell 5.1). Paths/defaults at the top.
 - `worker.ps1` – copy → encode → upload pipeline, started by the GUI on every Start.
 - `build/Launcher.cs` – tiny `.exe` launcher (no console). `build/make_icon.ps1` – regenerates `CamOffload.ico`.
-- Runtime (gitignored): `einstellungen.json`, `logs/`, `temp/`, `*.exe`.
+- Runtime (gitignored): `einstellungen.json`, `lokal.ps1`, `logs/`, `temp/`, `*.exe`.
 
 ## Setup
 
@@ -24,8 +24,9 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
    ffmpeg -hide_banner -loglevel error -y -hwaccel d3d11va -t 3 -i IN.MP4 -map 0:v:0 -c:v hevc_amf -quality balanced -rc cqp -qp_i 33 -qp_p 33 -bf 0 -profile:v main10 -pix_fmt p010le "$env:TEMP\amf-test.mp4"
    ```
    Exit code 0 = OK. Delete the test file afterwards.
-3. Ask the user for their backup and compressed destinations, then set `$BatchSrc` / `$BatchDst` at the top
-   of `CamOffload.ps1`. Leave `$BatchState` empty (it only feeds the author's separate batch script).
+3. Ask the user for their backup and compressed destinations, then set `$BatchSrc` / `$BatchDst` in a new
+   `lokal.ps1` next to `CamOffload.ps1` (overrides the defaults at its top, UTF-8 with BOM). Optional: `$TempDir`
+   on a fast SSD (its own folder, it is emptied on every run). Leave `$BatchState` unset.
 4. Build the launcher (optional):
    ```powershell
    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /win32icon:CamOffload.ico /r:System.Windows.Forms.dll /out:CamOffload.exe build\Launcher.cs
@@ -42,4 +43,4 @@ Setup guide for coding agents. Windows only. Read README.md only if you need the
 - Never delete or modify files on the camera/SD card or the backup destination unless the user asks.
 - Keep `-bf 0` and do not add `-hwaccel_output_format` (causes corrupted frames on AMF).
 - `.ps1` files must stay UTF-8 **with BOM** (German umlauts in PowerShell 5.1).
-- Do not commit `einstellungen.json`, `logs/`, `temp/` or `*.exe`.
+- Do not commit `einstellungen.json`, `lokal.ps1`, `logs/`, `temp/` or `*.exe`.
