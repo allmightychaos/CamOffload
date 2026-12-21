@@ -714,9 +714,13 @@ if ($cancelled) { Log 'Abgebrochen. Angefangene Dateien werden beim nächsten St
 elseif ($S.Pause) { Log 'Pausiert. Mit "Start" geht es weiter.' }
 
 if ($completed -and $S.DeleteList.Count -gt 0) {
-    $n = 0
-    foreach ($p in $S.DeleteList) { try { [IO.File]::Delete($p); $n++ } catch { Log "Konnte nicht löschen: $p" } }
-    Log "$n ausgeschlossene Dateien von der Quelle gelöscht."
+    if ($S.CountFail -eq 0) {
+        $n = 0
+        foreach ($p in $S.DeleteList) { try { [IO.File]::Delete($p); $n++ } catch { Log "Konnte nicht löschen: $p" } }
+        Log "$n ausgeschlossene Dateien von der Quelle gelöscht."
+    } else {
+        Log "$($S.DeleteList.Count) ausgeschlossene Dateien behalten (Durchlauf hatte $($S.CountFail) Fehler)."
+    }
 }
 
 # Videos von der Quelle löschen: nur was geprüft im Ziel liegt
