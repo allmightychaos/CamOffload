@@ -45,8 +45,8 @@ No installer, no runtime, no dependencies beyond FFmpeg: two PowerShell scripts 
 
 |  |  |
 |---|---|
-| **Three-stage pipeline** | Reading from the camera, GPU encoding and writing to the destination each run in their own thread. |
-| **Adaptive order** | Keeps one clip ready for the GPU and fetches backup-only files in between. Uses drive and GPU speeds measured on your machine (`tempo.json`, local only, no file names). |
+| **Three-stage pipeline** | Reading from the camera, GPU encoding (up to 2 concurrent streams on `balanced`/`speed`) and writing to the destination each run concurrently, with double-buffered copy/SHA-256 I/O. |
+| **Adaptive order** | Simulates the full pipeline to pick the fastest clip order (pyramid / ramp-LPT-tail / ascending), keeps the GPU fed via runway-based prefetching, and interleaves backup-only files in between (`tempo.json`, local only, no file names). |
 | **Per-file actions** | `komprimieren` (compressed copy; original optionally backed up too) or `nur sichern` (original only, e.g. for Gyroflow). |
 | **Pattern exclusion** | `*.LRF;*.JPG` style filters, with optional deletion from the card after a complete run. |
 | **Pause & resume** | Pause after the current clip, cancel instantly, resume later – finished files are skipped. |
@@ -145,8 +145,7 @@ dense foliage and gravel.
 | OS | Windows 11 Home, build 26200 |
 | FFmpeg | 8.0.1 full build (gyan.dev) |
 
-Throughput is bound by the GPU's fixed-function video engine (VCN): parallel encodes do not scale, and
-Task Manager shows ~60–80 % *Video Encode* load at ~40–50 W. That is expected, not a misconfiguration.
+Throughput is bound by the GPU's fixed-function video engine (VCN): `quality` saturates at ~61 fps with a single stream, while `balanced` (~110 → ~128 fps) and `speed` (~110 → ~138 fps) benefit from running two streams in parallel. Task Manager shows ~60–80 % *Video Encode* load at ~40–50 W. That is expected, not a misconfiguration.
 
 </details>
 

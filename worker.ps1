@@ -1,17 +1,283 @@
 ﻿# Arbeits-Teil der App: läuft im Hintergrund, spricht über $S (synchronisierte Hashtable) mit dem Fenster.
 # Drei Stufen laufen gleichzeitig, jede in ihrem eigenen Thread:
-#   Holen (Quelle -> lokal)  ->  Komprimieren (GPU)  ->  Hochladen + Prüfen (lokal -> Ziel)
+#   Holen (Quelle -> lokal)  ->  Komprimieren (GPU, 2x parallel bei balanced/speed)  ->  Hochladen + Prüfen (lokal -> Ziel)
 # Jede Kopie wird per SHA256 geprüft: beim Holen mitgerechnet, nach dem Hochladen vom Ziel zurückgelesen.
 param($S)
 $ErrorActionPreference = 'Stop'
+
+# Native Helfer einmal pro Prozess kompilieren:
+# - CamOffloadNative.Power: hält Windows während des Durchlaufs wach
+# - CamOffloadIO: doppelt gepuffertes Kopieren/Prüfen (Lesen + SHA256 + Schreiben überlappt)
+# - CamOffloadSched: Flow-Shop-Simulator und Reihenfolge-Optimierer für 1 oder 2 GPU-Slots
+if (-not ('CamOffloadNative.Power' -as [type])) {
+    Add-Type -Namespace CamOffloadNative -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'
+}
+if (-not ('CamOffloadIO' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+
+public static class CamOffloadIO {
+    const int BUF = 4194304;
+    static void Report(IDictionary state, string stage, string name, string what, long done, long total, Stopwatch sw) {
+        if (sw.ElapsedMilliseconds < 500) return;
+        sw.Restart();
+        double pct = 100.0 * done / Math.Max(1.0, (double)total);
+        state[stage] = string.Format("{0}\t{1}\t{2:N0} %\t{3:N2} / {4:N2} GB", name, what, pct, done / 1073741824.0, total / 1073741824.0);
+    }
+    static void CheckStop(IDictionary state, bool stopOnPause) {
+        if (state == null) return;
+        if (state["Cancel"] is bool && (bool)state["Cancel"]) throw new Exception("Abgebrochen");
+        if (stopOnPause && state["Pause"] is bool && (bool)state["Pause"]) throw new Exception("PAUSE");
+    }
+    public static string CopyHash(string from, string to, IDictionary state, string stage, string name, string what, bool stopOnPause) {
+        var b0 = new byte[BUF];
+        var b1 = new byte[BUF];
+        var sw = Stopwatch.StartNew();
+        using (var sha = SHA256.Create())
+        using (var src = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
+        using (var dst = new FileStream(to, FileMode.Create, FileAccess.Write, FileShare.None, 4096)) {
+            long total = src.Length, done = 0;
+            CheckStop(state, stopOnPause);
+            int n = src.Read(b0, 0, BUF);
+            byte[] cur = b0, nxt = b1;
+            while (n > 0) {
+                CheckStop(state, stopOnPause);
+                var curBuf = cur; int curN = n; var nxtBuf = nxt;
+                var readTask = Task.Run(() => src.Read(nxtBuf, 0, BUF));
+                var hashTask = Task.Run(() => sha.TransformBlock(curBuf, 0, curN, null, 0));
+                try {
+                    dst.Write(curBuf, 0, curN);
+                } catch {
+                    try { Task.WaitAll(readTask, hashTask); } catch {}
+                    throw;
+                }
+                Task.WaitAll(readTask, hashTask);
+                done += curN;
+                Report(state, stage, name, what, done, total, sw);
+                n = readTask.Result;
+                var tmp = cur; cur = nxt; nxt = tmp;
+            }
+            sha.TransformFinalBlock(new byte[0], 0, 0);
+            return BitConverter.ToString(sha.Hash).Replace("-", "");
+        }
+    }
+    public static string HashFile(string path, bool noBuf, IDictionary state, string stage, string name, string what) {
+        var b0 = new byte[BUF];
+        var b1 = new byte[BUF];
+        var sw = Stopwatch.StartNew();
+        var opts = noBuf ? (FileOptions)0x20000000 : FileOptions.SequentialScan;
+        using (var sha = SHA256.Create())
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, noBuf ? 1 : 4096, opts)) {
+            long total = fs.Length, done = 0;
+            CheckStop(state, false);
+            int n = fs.Read(b0, 0, BUF);
+            byte[] cur = b0, nxt = b1;
+            while (n > 0) {
+                CheckStop(state, false);
+                var curBuf = cur; int curN = n; var nxtBuf = nxt;
+                var readTask = Task.Run(() => fs.Read(nxtBuf, 0, BUF));
+                try {
+                    sha.TransformBlock(curBuf, 0, curN, null, 0);
+                } catch {
+                    try { readTask.Wait(); } catch {}
+                    throw;
+                }
+                readTask.Wait();
+                done += curN;
+                Report(state, stage, name, what, done, total, sw);
+                n = readTask.Result;
+                var tmp = cur; cur = nxt; nxt = tmp;
+            }
+            sha.TransformFinalBlock(new byte[0], 0, 0);
+            return BitConverter.ToString(sha.Hash).Replace("-", "");
+        }
+    }
+}
+'@
+}
+if (-not ('CamOffloadSched' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+
+public static class CamOffloadSched {
+    struct Item { public int Id; public double Size, F, G, U; }
+
+    static double Sim(Item[] ord, int maxEnc, double sharedFac) {
+        int n = ord.Length;
+        double t = 0; int nextF = 0, done = 0;
+        bool upEver = false;
+        var encQ = new Queue<int>();
+        var upQ = new Queue<int>();
+        int fBusy = -1, uBusy = -1;
+        double fEnd = double.PositiveInfinity, uEnd = double.PositiveInfinity;
+        int[] gSlot = new int[maxEnc];
+        double[] gRem = new double[maxEnc];
+        for (int i = 0; i < maxEnc; i++) gSlot[i] = -1;
+
+        while (done < n) {
+            if (uBusy == -1 && upQ.Count > 0) { uBusy = upQ.Dequeue(); uEnd = t + ord[uBusy].U; upEver = true; }
+            int activeG = 0;
+            for (int i = 0; i < maxEnc; i++) if (gSlot[i] != -1) activeG++;
+            for (int i = 0; i < maxEnc; i++) {
+                if (gSlot[i] == -1 && encQ.Count > 0) {
+                    if (maxEnc > 1 && activeG == 1 && !upEver && n > 1) {
+                        int other = (gSlot[0] != -1) ? gSlot[0] : gSlot[1];
+                        if (ord[other].Size < 1536.0) break;
+                    }
+                    gSlot[i] = encQ.Dequeue(); gRem[i] = ord[gSlot[i]].G; activeG++;
+                }
+            }
+            if (fBusy == -1 && nextF < n) {
+                // gpuMBs ist der kombinierte Vollast-Durchsatz; bei 1 aktivem Slot von 2 ist er 1/sharedFac.
+                double singleRel = (maxEnc > 1) ? (1.0 / sharedFac) : 1.0;
+                double rateNow = (activeG > 1) ? 1.0 : singleRel;
+                double runway = 0;
+                for (int i = 0; i < maxEnc; i++) if (gSlot[i] != -1) runway += gRem[i] / rateNow;
+                foreach (var q in encQ) runway += ord[q].G;
+                double needF = ord[nextF].F;
+                bool needNow = (encQ.Count < maxEnc) || (runway < needF * 1.35 + 15.0);
+                bool softOk = (encQ.Count < maxEnc + 1) && (upQ.Count < 6);
+                if ((needNow && encQ.Count < 8) || softOk) { fBusy = nextF++; fEnd = t + needF; }
+            }
+            double singleSlotRate = (maxEnc > 1) ? (1.0 / sharedFac) : 1.0;
+            double ratePerSlot = (activeG > 1) ? (1.0 / activeG) : singleSlotRate;
+            double nextT = Math.Min(fEnd, uEnd);
+            for (int i = 0; i < maxEnc; i++) {
+                if (gSlot[i] != -1) {
+                    double ge = t + gRem[i] / ratePerSlot;
+                    if (ge < nextT) nextT = ge;
+                }
+            }
+            double dt = nextT - t;
+            for (int i = 0; i < maxEnc; i++) if (gSlot[i] != -1) gRem[i] -= dt * ratePerSlot;
+            t = nextT;
+            if (fEnd <= t + 1e-9) { encQ.Enqueue(fBusy); fBusy = -1; fEnd = double.PositiveInfinity; }
+            for (int i = 0; i < maxEnc; i++) {
+                if (gSlot[i] != -1 && gRem[i] <= 1e-7) { upQ.Enqueue(gSlot[i]); gSlot[i] = -1; gRem[i] = 0; }
+            }
+            if (uEnd <= t + 1e-9) { done++; uBusy = -1; uEnd = double.PositiveInfinity; }
+        }
+        return t;
+    }
+
+    public static int[] Optimize(double[] sizesMB, double readMBs, double gpuMBs, double destMBs, bool backup, int maxEnc, double sharedFac) {
+        int n = sizesMB.Length;
+        var orig = new Item[n];
+        double outFac = backup ? 1.7 : 0.7;
+        for (int i = 0; i < n; i++) {
+            double mb = sizesMB[i];
+            orig[i] = new Item { Id = i, Size = mb, F = mb / readMBs, G = mb / gpuMBs, U = (mb * outFac) / destMBs };
+        }
+        if (n < 2) { var r = new int[n]; for (int i = 0; i < n; i++) r[i] = i; return r; }
+
+        var cands = new List<Item[]>();
+        cands.Add(orig);
+
+        var asc = (Item[])orig.Clone();
+        Array.Sort(asc, (a, b) => a.Size.CompareTo(b.Size));
+        cands.Add(asc);
+
+        var desc = (Item[])asc.Clone();
+        Array.Reverse(desc);
+        cands.Add(desc);
+
+        // Gewichtete Pyramide (kleine Clips an beide Enden proportional zu Holen/Upload)
+        var pyrW = new Item[n];
+        int l = 0, r2 = n - 1; double sumL = 0, sumR = 0;
+        for (int i = 0; i < n; i++) {
+            var it = asc[i];
+            if ((i == 0 && it.F <= it.U) || (i > 0 && sumL + it.F <= sumR + it.U)) { pyrW[l++] = it; sumL += it.F; }
+            else { pyrW[r2--] = it; sumR += it.U; }
+        }
+        cands.Add(pyrW);
+
+        // Alternierende Pyramide
+        var pyrA = new Item[n]; l = 0; r2 = n - 1;
+        for (int i = 0; i < n; i++) { if (i % 2 == 0) pyrA[l++] = asc[i]; else pyrA[r2--] = asc[i]; }
+        cands.Add(pyrA);
+
+        // Ramp-Up + LPT + Small-Tail: kleinste Clips ans Ende, sonst größten Clip der ohne GPU-Pause geholt werden kann
+        for (int tl = 0; tl <= Math.Min(3, n - 1); tl++) {
+            var pool = new List<Item>(n - tl);
+            var tail = new List<Item>(tl);
+            for (int i = 0; i < tl; i++) tail.Add(asc[i]);
+            for (int i = tl; i < n; i++) pool.Add(asc[i]);
+            var seq = new List<Item>(n);
+            double fClk = 0, gClk = 0;
+            while (pool.Count > 0) {
+                double lead = Math.Max(0, gClk - fClk);
+                int pick = -1;
+                for (int i = pool.Count - 1; i >= 0; i--) { if (pool[i].F <= lead) { pick = i; break; } }
+                if (pick == -1) pick = 0;
+                var x = pool[pick]; pool.RemoveAt(pick); seq.Add(x);
+                fClk += x.F; gClk = Math.Max(gClk, fClk) + x.G;
+            }
+            for (int i = tail.Count - 1; i >= 0; i--) seq.Add(tail[i]);
+            cands.Add(seq.ToArray());
+        }
+
+        // Head-LPT-Tail für schnelle SD + 2x GPU
+        for (int h = 1; h <= Math.Min(2, n / 2); h++) {
+            for (int tl = 1; tl <= Math.Min(2, n - h); tl++) {
+                var hlt = new Item[n]; int idx = 0;
+                var hl = new List<Item>(); var tll = new List<Item>();
+                for (int i = 0; i < h + tl; i++) {
+                    if ((i % 2 == 0 && hl.Count < h) || tll.Count >= tl) hl.Add(asc[i]); else tll.Add(asc[i]);
+                }
+                foreach (var x in hl) hlt[idx++] = x;
+                for (int i = n - 1; i >= h + tl; i--) hlt[idx++] = asc[i];
+                for (int i = tll.Count - 1; i >= 0; i--) hlt[idx++] = tll[i];
+                cands.Add(hlt);
+            }
+        }
+
+        Item[] best = orig;
+        double origT = Sim(orig, maxEnc, sharedFac);
+        double bestT = origT;
+        for (int c = 1; c < cands.Count; c++) {
+            double v = Sim(cands[c], maxEnc, sharedFac);
+            if (v < bestT - 1.0) { bestT = v; best = cands[c]; }
+        }
+
+        // Feinschliff per 2-opt (bei <= 80 Clips in wenigen Millisekunden)
+        if (n <= 80) {
+            var cur = (Item[])best.Clone();
+            double curT = bestT;
+            for (int pass = 0; pass < 3; pass++) {
+                bool imp = false;
+                for (int i = 0; i < n; i++) {
+                    for (int j = i + 1; j < n; j++) {
+                        var tmp = cur[i]; cur[i] = cur[j]; cur[j] = tmp;
+                        double v = Sim(cur, maxEnc, sharedFac);
+                        if (v < curT - 0.5) { curT = v; imp = true; }
+                        else { tmp = cur[i]; cur[i] = cur[j]; cur[j] = tmp; }
+                    }
+                }
+                if (!imp) break;
+            }
+            if (curT < bestT - 0.5) { bestT = curT; best = cur; }
+        }
+
+        // Originalreihenfolge behalten, wenn der Gewinn vernachlässigbar ist (< 2 s)
+        if (origT - bestT < 2.0) best = orig;
+        var res = new int[n];
+        for (int i = 0; i < n; i++) res[i] = best[i].Id;
+        return res;
+    }
+}
+'@
+}
 
 $common = @'
 $ErrorActionPreference = 'Stop'
 $Inv  = [Globalization.CultureInfo]::InvariantCulture
 $Temp = $S.TempDir
-$script:enc    = $null
-$script:swEnc  = [Diagnostics.Stopwatch]::StartNew()
-$script:swCopy = [Diagnostics.Stopwatch]::StartNew()
 
 function Log($t) { $S.Log.Enqueue(('[{0:HH:mm:ss}] {1}' -f (Get-Date), $t)) }
 function ToD($x) { $v = 0.0; if ([double]::TryParse([string]$x, [Globalization.NumberStyles]::Float, $Inv, [ref]$v)) { $v } else { 0.0 } }
@@ -30,59 +296,38 @@ function Add-Speed($key, $bytes, $secs) {
     $v = $bytes / 1MB / $secs; $old = $S.Tempo[$key]
     $S.Tempo[$key] = [math]::Round($(if ($old) { 0.7 * $old + 0.3 * $v } else { $v }), 1)
 }
-function Hex($sha) { [BitConverter]::ToString($sha.Hash) -replace '-', '' }
 
-function Show-Progress($stage, $job, $what, $done, $total) {
-    if ($script:swCopy.ElapsedMilliseconds -lt 500) { return }
-    $script:swCopy.Restart()
-    $S[$stage] = "{0}`t{1}`t{2:N0} %`t{3:N2} / {4}" -f $job.Name, $what, (100.0 * $done / [math]::Max([double]1, [double]$total)), ($done / 1GB), (GB $total)
-}
-
-# Kopiert mit Fortschritt und rechnet dabei SHA256 der gelesenen Daten mit.
+# Kopiert doppelt gepuffert (Lesen + SHA256 + Schreiben überlappt).
 # Schreibt erst "<ziel>.part" und benennt erst nach Größenprüfung um. Gibt den Hash zurück.
 function Copy-WithProgress($from, $to, $stage, $job, $what, [bool]$stopOnPause = $false) {
     $part = "$to.part"
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $src = [IO.File]::OpenRead($from)
     try {
-        $dst = [IO.File]::Create($part)
-        try {
-            $buf = New-Object byte[] 4194304; $total = $src.Length; $done = 0
-            while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
-                if ($S.Cancel) { throw 'Abgebrochen' }
-                if ($stopOnPause -and $S.Pause) { throw 'PAUSE' }
-                [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
-                $dst.Write($buf, 0, $n); $done += $n
-                Show-Progress $stage $job $what $done $total
-            }
-        } finally { $dst.Dispose() }
-    } catch { Remove-Quiet $part; throw } finally { $src.Dispose() }
-    [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        $h = [CamOffloadIO]::CopyHash($from, $part, $S, $stage, $job.Name, $what, $stopOnPause)
+    } catch {
+        Remove-Quiet $part
+        $msg = $_.Exception.Message
+        if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+        throw $msg
+    }
     if (([IO.FileInfo]$part).Length -ne ([IO.FileInfo]$from).Length) { Remove-Quiet $part; throw "Kopie unvollständig: $to" }
     if ([IO.File]::Exists($to)) { [IO.File]::Delete($to) }
     [IO.File]::Move($part, $to)
     $S[$stage] = ''
-    Hex $sha
+    $h
 }
 
 # SHA256 einer Datei. Am Ziel ungepuffert gelesen, damit wirklich vom Datenträger/NAS gelesen wird und nicht aus dem Cache.
 function Hash-File($p, $stage, $job, $what) {
     foreach ($nobuf in @($true, $false)) {
-        $sha = [Security.Cryptography.SHA256]::Create(); $fs = $null
         try {
-            $fs = if ($nobuf) { New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, [int]1, [IO.FileOptions]([Enum]::ToObject([IO.FileOptions], 0x20000000))) } else { [IO.File]::OpenRead($p) }
-            $buf = New-Object byte[] 4194304; $total = $fs.Length; $done = 0
-            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
-                if ($S.Cancel) { throw 'Abgebrochen' }
-                [void]$sha.TransformBlock($buf, 0, $n, $null, 0); $done += $n
-                Show-Progress $stage $job $what $done $total
-            }
-            [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+            $h = [CamOffloadIO]::HashFile($p, $nobuf, $S, $stage, $job.Name, $what)
             $S[$stage] = ''
-            return (Hex $sha)
+            return $h
         } catch {
-            if ($S.Cancel -or -not $nobuf) { throw }      # ungepuffert nicht möglich -> normal lesen
-        } finally { if ($fs) { $fs.Dispose() } }
+            $msg = $_.Exception.Message
+            if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+            if ($S.Cancel -or $msg -eq 'Abgebrochen' -or -not $nobuf) { throw $msg }      # ungepuffert nicht möglich -> normal lesen
+        }
     }
 }
 
@@ -91,7 +336,6 @@ function Fail($job, $err) {
     $msg = if ($err -is [Management.Automation.ErrorRecord]) { $err.Exception.Message } else { [string]$err }
     $job.Failed = $true; $job.Status = 'FEHLER: ' + $msg
     Log "FEHLER bei $($job.Name): $msg"
-    if ($script:enc -and [object]::ReferenceEquals($script:enc.Job, $job)) { try { $script:enc.Proc.Kill() } catch {}; $script:enc = $null; $S.TxtEnc = '' }
     Remove-Quiet $job.Out; Remove-Quiet $job.Local
     Add-Stat 'CountFail' 1
 }
@@ -121,7 +365,9 @@ function Fetch($job) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     try { $job.SrcHash = Copy-WithProgress $job.Src $job.Local 'TxtCopy' $job 'holen' $true }
     catch { $job.InTemp = $false; throw }
-    Add-Speed ('holen ' + [IO.Path]::GetPathRoot($job.Src)) $job.Size $sw.Elapsed.TotalSeconds
+    $key = 'holen ' + [IO.Path]::GetPathRoot($job.Src)
+    Add-Speed $key $job.Size $sw.Elapsed.TotalSeconds
+    $S.ReadSpeed = Speed $key $S.ReadSpeed
     Add-Stat 'BusyCopy' $sw.Elapsed.TotalSeconds
 }
 # Passt die Datei (und ihr Encode) noch auf die lokale Platte? Ist dort nichts von uns, wird es immer versucht.
@@ -129,25 +375,38 @@ function Has-Room($job) {
     $mine = @($S.Work | Where-Object { $_.InTemp -and -not $_.Done -and -not $_.Failed })
     if (-not $mine) { return $true }
     try { $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Temp))).AvailableFreeSpace } catch { return $true }
-    foreach ($m in $mine) { if ($m.NeedOut) { $free -= $m.Size } }
+    foreach ($m in $mine) {
+        if ($m.NeedOut) {
+            $written = 0L
+            if ($m.Out -and [IO.File]::Exists($m.Out)) { try { $written = ([IO.FileInfo]$m.Out).Length } catch {} }
+            $free -= [math]::Max(0L, ($m.Size - $written))
+        }
+    }
     ($free - $job.Size * $(if ($job.OnlyBackup) { 1 } else { 2 })) -gt 5GB
 }
-# Wählt die nächste Datei: Zuerst muss die GPU ein Video in Reserve haben, dazwischen kommen "nur sichern"-Dateien dran.
-# Gibt $null zurück, wenn gerade genug vorgeholt ist.
+# Zeitbasierter Vorlauf: GPU nie aushungern (auch nicht, wenn mehrere kleine Clips im Upload warten).
+# Dazwischen werden "nur sichern"-Dateien eingeschoben, solange die GPU sicher versorgt ist.
 function Next-Job($toEnc, $toBk) {
-    $q = $S.EncQ.Count; $up = $S.UpQ.Count
-    $encOk = $toEnc.Count -gt 0 -and $q -lt 2 -and $up -lt 4
-    if ($encOk -and $q -eq 0) { return $toEnc[0] }
-    if ($toBk.Count -gt 0 -and $up -lt 2) {
-        if ($toEnc.Count -eq 0) { return $toBk[0] }
-        # So lange ist die GPU noch versorgt. In dieser Zeit müssen die Sicherung und das nächste Video geholt sein.
-        $read = $S.ReadSpeed * 1MB
-        $left = [double]$S.EncLeft; foreach ($x in $S.EncQ.ToArray()) { $left += $x.Size / ($S.GpuSpeed * 1MB) }
-        $fit = $toBk | Where-Object { ($_.Size + $toEnc[0].Size) / $read -le $left } | Sort-Object { $_.Size } -Descending | Select-Object -First 1
-        if ($fit) { return $fit }
-        if (-not $encOk) { return ($toBk | Sort-Object { $_.Size } | Select-Object -First 1) }
+    $q = $S.EncQ.Count; $up = $S.UpQ.Count; $maxEnc = [int]$S.MaxEnc
+    $read = [math]::Max(1.0, [double]$S.ReadSpeed) * 1MB
+    $gpu  = [math]::Max(1.0, [double]$S.GpuSpeed) * 1MB
+    $runway = [double]$S.EncLeft
+    foreach ($x in $S.EncQ.ToArray()) { $runway += $x.Size / $gpu }
+
+    # 1. GPU hat Vorrang: direkt holen, wenn Slots/Puffer knapp sind oder der nächste Clip sonst nicht rechtzeitig ankommt
+    if ($toEnc.Count -gt 0) {
+        $needNext = $toEnc[0].Size / $read
+        if ($q -lt $maxEnc -or ($q -lt 8 -and $runway -lt ($needNext * 1.35 + 15.0))) { return $toEnc[0] }
     }
-    if ($encOk) { return $toEnc[0] }
+    # 2. "Nur sichern"-Clips einschieben, wenn sie in den GPU-Vorlauf passen (oder keine Encodes mehr offen sind)
+    if ($toBk.Count -gt 0 -and $up -lt 4) {
+        if ($toEnc.Count -eq 0) { return $toBk[0] }
+        $fit = $toBk | Where-Object { ($_.Size + $toEnc[0].Size) / $read + 5.0 -le $runway } | Sort-Object { $_.Size } -Descending | Select-Object -First 1
+        if ($fit) { return $fit }
+        if ($q -ge $maxEnc + 1) { return ($toBk | Sort-Object { $_.Size } | Select-Object -First 1) }
+    }
+    # 3. Sanfter Vorlauf, solange SSD und Upload-Schlange entspannt sind
+    if ($toEnc.Count -gt 0 -and $q -lt ($maxEnc + 1) -and $up -lt 6) { return $toEnc[0] }
     $null
 }
 try {
@@ -156,7 +415,7 @@ try {
     while ($toEnc.Count + $toBk.Count -gt 0) {
         if ($S.Cancel -or $S.EncDone) { return }
         $job = if ($S.Pause) { $null } else { Next-Job $toEnc $toBk }
-        if (-not $job -or -not (Has-Room $job)) { Start-Sleep -Milliseconds 300; continue }
+        if (-not $job -or -not (Has-Room $job)) { Start-Sleep -Milliseconds 200; continue }
         try {
             Fetch $job
             if ($job.OnlyBackup) { $job.Status = 'geholt, wartet auf Upload'; $S.UpQ.Enqueue($job) }
@@ -183,6 +442,7 @@ function Upload-Verified($from, $dir, $job, $expect) {
     $t
 }
 function Finish($job) {
+    $S.UpStarted = $true
     $job.Status = 'wird hochgeladen'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     if ($job.OnlyBackup -or $S.Backup) { [void](Upload-Verified $job.Local $S.BackupDir $job $job.SrcHash) }
@@ -209,46 +469,79 @@ try {
         $job = $null
         if ($S.UpQ.TryDequeue([ref]$job)) { try { Finish $job } catch { Fail $job $_ } }
         elseif ($S.EncDone -and $S.FetchDone -and $S.UpQ.IsEmpty) { return }
-        else { Start-Sleep -Milliseconds 200 }
+        else { Start-Sleep -Milliseconds 150 }
     }
 } catch {} finally { $S.TxtUp = '' }
 '@
 
 . ([ScriptBlock]::Create($common))
 
-# ---------------- Stufe 2: Komprimieren (dieser Thread) ----------------
-function Poll-Encode {
-    $e = $script:enc
-    if (-not $e -or $script:swEnc.ElapsedMilliseconds -lt 700) { return }
-    $script:swEnc.Restart()
-    try {   # nur Anzeige: darf nie die eigentliche Arbeit abbrechen
-        if (-not (Test-Path -LiteralPath $e.Prog)) { return }
-        $pl = @(Get-Content -LiteralPath $e.Prog -Tail 12 -ErrorAction SilentlyContinue)
-        $us = ([string]($pl | Where-Object { $_ -like 'out_time_us=*' } | Select-Object -Last 1)) -replace 'out_time_us=', ''
-        $sp = ToD ((([string]($pl | Where-Object { $_ -like 'speed=*' } | Select-Object -Last 1)) -replace 'speed=', '' -replace 'x', '').Trim())
-        if ($us -match '^\d+$' -and $e.Dur -gt 0) {
-            $pos = [double]$us / 1e6; $pct = [math]::Min(100, 100 * $pos / $e.Dur)
-            $eta = if ($sp -gt 0) { ($e.Dur - $pos) / $sp } else { 0 }
-            if ($sp -gt 0) { $S.EncLeft = $eta }
-            $e.Job.Status = 'wird komprimiert {0:N0} %' -f $pct
-            $S.TxtEnc = "{0}`t{1:N2}x`t{2:N0} %`tnoch {3}" -f $e.Job.Name, $sp, $pct, (Fmt-Dur $eta)
-        }
-    } catch {}
+# ---------------- Stufe 2: Komprimieren (dieser Thread, 1 oder 2 parallele Encodes) ----------------
+$script:encs  = New-Object Collections.ArrayList
+$script:swPol = [Diagnostics.Stopwatch]::StartNew()
+$script:swGpu = [Diagnostics.Stopwatch]::StartNew()
+
+function Account-Gpu {
+    $dt = $script:swGpu.Elapsed.TotalSeconds
+    $script:swGpu.Restart()
+    $cnt = $script:encs.Count
+    if ($cnt -gt 0 -and $dt -gt 0) {
+        Add-Stat 'BusyEnc' $dt
+        $share = $dt / $cnt
+        foreach ($e in $script:encs) { $e.GpuSec += $share }
+    }
 }
 
+function Poll-Encodes {
+    if ($script:encs.Count -eq 0) { $S.TxtEnc = ''; $S.EncLeft = 0.0; return }
+    if ($script:swPol.ElapsedMilliseconds -lt 600) { return }
+    $script:swPol.Restart()
+    $gpuBps = [math]::Max(1.0, [double]$S.GpuSpeed) * 1MB
+    $sumSp = 0.0; $remWork = 0.0; $shown = @()
+    foreach ($e in $script:encs) {
+        try {   # nur Anzeige: darf nie die eigentliche Arbeit abbrechen
+            if (Test-Path -LiteralPath $e.Prog) {
+                $pl = @(Get-Content -LiteralPath $e.Prog -Tail 12 -ErrorAction SilentlyContinue)
+                $us = ([string]($pl | Where-Object { $_ -like 'out_time_us=*' } | Select-Object -Last 1)) -replace 'out_time_us=', ''
+                $sp = ToD ((([string]($pl | Where-Object { $_ -like 'speed=*' } | Select-Object -Last 1)) -replace 'speed=', '' -replace 'x', '').Trim())
+                if ($us -match '^\d+$' -and $e.Dur -gt 0) {
+                    $pos = [double]$us / 1e6; $pct = [math]::Min(100, 100 * $pos / $e.Dur)
+                    $e.Pct = $pct; $e.Sp = $sp
+                    $e.Eta = if ($sp -gt 0) { ($e.Dur - $pos) / $sp } else { $e.Job.Size * (1.0 - $pct / 100.0) / $gpuBps }
+                    $e.Job.Status = 'wird komprimiert {0:N0} %' -f $pct
+                }
+            }
+        } catch {}
+        $sumSp += $e.Sp
+        $remWork += [math]::Max(0.0, $e.Job.Size * (1.0 - $e.Pct / 100.0)) / $gpuBps
+        $shown += $e
+    }
+    $S.EncLeft = $remWork
+    if ($shown.Count -eq 1) {
+        $e = $shown[0]
+        $S.TxtEnc = "{0}`t{1:N2}x`t{2:N0} %`tnoch {3}" -f $e.Job.Name, $e.Sp, $e.Pct, (Fmt-Dur $e.Eta)
+    } else {
+        $a = $shown[0]; $b = $shown[1]
+        $S.TxtEnc = "{0} (+1)`t{1:N2}x (2x)`t{2:N0} %`tnoch {3}  ({4} {5:N0} %)" -f $a.Job.Name, $sumSp, $a.Pct, (Fmt-Dur $a.Eta), $b.Job.Name, $b.Pct
+    }
+}
+
+# Startet einen Encode-Job. Gibt $true zurück, wenn ein ffmpeg-Prozess gestartet wurde; $false bei 1:1-Kopie (sofort uploadbereit).
 function Start-Work($job) {
     $job.Result = $job.Local; $job.Mode = 'kopiert'; $job.Grund = ''
-    $encode = $false; $dur = 0
+    $encode = $false; $dur = 0; $srcFrames = 0
     try {
-        $j = ((& ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,r_frame_rate -show_entries format=duration,bit_rate:format_tags=encoder -of json $job.Local) -join '') | ConvertFrom-Json
+        # nb_frames direkt hier mitlesen -> spart einen separaten ffprobe-Aufruf nach dem Encode
+        $j = ((& ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,r_frame_rate,nb_frames -show_entries format=duration,bit_rate:format_tags=encoder -of json $job.Local) -join '') | ConvertFrom-Json
         $vs = $j.streams[0]; $fps = 0
         if ($vs.r_frame_rate) { $p = $vs.r_frame_rate -split '/'; if ((ToD $p[1]) -gt 0) { $fps = (ToD $p[0]) / (ToD $p[1]) } }
+        if ([string]$vs.nb_frames -match '\d+') { $srcFrames = [int]$matches[0] }
         $mbps = (ToD $j.format.bit_rate) / 1e6; $dur = ToD $j.format.duration
         $isCam = ([string]$j.format.tags.encoder) -like 'DJI*'
         $encode = $isCam -and $mbps -ge $S.MinMbps -and $vs.codec_name -in @('hevc', 'h264') -and $fps -gt 0 -and $dur -gt 0
         if (-not $encode) { $job.Grund = if (-not $isCam) { 'kein Kamera-Original' } elseif ($mbps -lt $S.MinMbps) { 'niedrige Bitrate' } else { 'Format' } }
     } catch { $job.Grund = 'kein Video' }
-    if (-not $encode) { return }
+    if (-not $encode) { return $false }
 
     $job.Out = Join-Path $Temp ('{0:0000}_out.mp4' -f $job.Index)
     $prog = Join-Path $Temp ('{0:0000}_progress.txt' -f $job.Index)
@@ -261,32 +554,36 @@ function Start-Work($job) {
     $psi.EnvironmentVariables['FFREPORT'] = 'file=' + ((Join-Path $S.LogDir ([IO.Path]::GetFileNameWithoutExtension($job.Name) + '.log')) -replace '\\', '/' -replace ':', '\:') + ':level=16'
     $proc = [Diagnostics.Process]::Start($psi)
     try { $proc.PriorityClass = 'AboveNormal' } catch {}
-    $script:enc = @{ Proc = $proc; Job = $job; Prog = $prog; Dur = $dur; SW = [Diagnostics.Stopwatch]::StartNew() }
-    $S.EncLeft = $job.Size / ($S.GpuSpeed * 1MB)
+    $gpuBps = [math]::Max(1.0, [double]$S.GpuSpeed) * 1MB
+    $e = @{ Proc = $proc; Job = $job; Prog = $prog; Dur = $dur; SrcFrames = $srcFrames; GpuSec = 0.0; Pct = 0.0; Sp = 0.0; Eta = ($job.Size / $gpuBps) }
+    Account-Gpu
+    [void]$script:encs.Add($e)
     $job.Status = 'wird komprimiert 0 %'
+    $true
 }
 
-function Wait-Work($job) {
-    $e = $script:enc
-    if (-not $e -or -not [object]::ReferenceEquals($e.Job, $job)) { return }
-    while (-not $e.Proc.WaitForExit(500)) {
-        if ($S.Cancel) { try { $e.Proc.Kill() } catch {}; throw 'Abgebrochen' }
-        Poll-Encode
-    }
+function Complete-Work($e) {
+    $job = $e.Job
     $e.Proc.WaitForExit()
-    $script:enc = $null; $S.TxtEnc = ''; $S.EncLeft = 0
-    Add-Stat 'BusyEnc' $e.SW.Elapsed.TotalSeconds
     Remove-Quiet $e.Prog
     if ($e.Proc.ExitCode -ne 0) { throw "ffmpeg Exitcode $($e.Proc.ExitCode) (Log in logs\)" }
-    $fi = Frames $job.Local; $fo = Frames $job.Out
+    $fi = if ($e.SrcFrames -gt 0) { $e.SrcFrames } else { Frames $job.Local }
+    $fo = Frames $job.Out
     $ok = if ($fi -gt 0 -and $fo -gt 0) { $fi -eq $fo } else { [math]::Abs((Dur $job.Out) - $e.Dur) -lt 0.1 }
     if (-not $ok) { throw "Frame-Anzahl stimmt nicht ($fo statt $fi)" }
-    Add-Speed ('gpu ' + $S.Preset) $job.Size $e.SW.Elapsed.TotalSeconds
+    $gpuKey = 'gpu ' + $S.Preset
+    Add-Speed $gpuKey $job.Size ([math]::Max(0.1, $e.GpuSec))
+    $S.GpuSpeed = Speed $gpuKey $S.GpuSpeed
     if (([IO.FileInfo]$job.Out).Length -lt $job.Size) {
         $job.Result = $job.Out; $job.Mode = 'komprimiert'
         if (-not $S.Backup) { Remove-Quiet $job.Local }   # Platz schaffen, hochgeladen wird nur der Encode
+    } else {
+        $job.Grund = 'Encode nicht kleiner'; Remove-Quiet $job.Out
     }
-    else { $job.Grund = 'Encode nicht kleiner'; Remove-Quiet $job.Out }
+    $job.NeedOut = $false
+    $job.Status = 'wartet auf Upload'
+    $S.UpStarted = $true
+    $S.UpQ.Enqueue($job)
 }
 
 # Prüft eine Datei, die schon aus einem früheren Durchlauf im Ziel liegt, bevor ihr Original von der Quelle gelöscht wird.
@@ -303,22 +600,13 @@ function Verify-Existing($job) {
     return ($fi -gt 0 -and $fi -eq $fo)
 }
 
-# Bringt die Videos zum Komprimieren in die Reihenfolge mit der kürzesten geschätzten Dauer.
-# Kandidaten: wie ausgewählt und zwei nach der Johnson-Regel (auf drei Stufen erweitert, "CDS-Verfahren").
-function Sort-Work($jobs, $read, $gpu, $dest) {
-    $items = @(foreach ($j in $jobs) {
-        $mb = $j.Size / 1MB; $out = 0.7 * $mb; if ($S.Backup) { $out += $mb }
-        [pscustomobject]@{ Job = $j; F = $mb / $read; G = $mb / $gpu; U = $out / $dest }
-    })
-    if ($items.Count -lt 2) { return $jobs }
-    function Johnson($a, $b) { @($items | Where-Object { (& $a) -lt (& $b) } | Sort-Object { & $a }) + @($items | Where-Object { (& $a) -ge (& $b) } | Sort-Object { & $b } -Descending) }
-    $best = $null; $bestT = [double]::MaxValue
-    foreach ($c in @($items), (Johnson { $_.F } { $_.U }), (Johnson { $_.F + $_.G } { $_.G + $_.U })) {
-        $f = 0.0; $g = 0.0; $u = 0.0
-        foreach ($x in $c) { $f += $x.F; $g = [math]::Max($g, $f) + $x.G; $u = [math]::Max($u, $g) + $x.U }
-        if ($u -lt $bestT - 1) { $bestT = $u; $best = $c }
-    }
-    $best | ForEach-Object { $_.Job }
+# Bringt die Videos zum Komprimieren per Simulator + 2-opt in die schnellste Reihenfolge (Pyramide / Ramp-LPT-Tail / auf-/absteigend).
+function Sort-Work($jobs, $read, $gpu, $dest, $maxEnc, $sharedFac) {
+    if ($jobs.Count -lt 2) { return $jobs }
+    $sizes = New-Object double[] $jobs.Count
+    for ($i = 0; $i -lt $jobs.Count; $i++) { $sizes[$i] = [double]$jobs[$i].Size / 1MB }
+    $idx = [CamOffloadSched]::Optimize($sizes, [double]$read, [double]$gpu, [double]$dest, [bool]$S.Backup, [int]$maxEnc, [double]$sharedFac)
+    foreach ($k in $idx) { $jobs[$k] }
 }
 
 function New-Stage($code) {
@@ -328,9 +616,6 @@ function New-Stage($code) {
 }
 
 # ---------------- Hauptablauf ----------------
-if (-not ('CamOffloadNative.Power' -as [type])) {
-    Add-Type -Namespace CamOffloadNative -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'
-}
 [void][CamOffloadNative.Power]::SetThreadExecutionState([uint32]'0x80000001')   # PC bleibt wach, solange es läuft
 New-Item -ItemType Directory -Force $Temp, $S.LogDir | Out-Null
 Get-ChildItem -LiteralPath $Temp -File -Force | ForEach-Object { Remove-Quiet $_.FullName }
@@ -341,52 +626,84 @@ foreach ($job in $S.Jobs) {
     if ([IO.File]::Exists($target)) { $job.Status = 'schon vorhanden, übersprungen'; $job.Done = $true; $job.Skipped = $true; $S.CountSkip++; $S.BytesDone += $job.Size; continue }
     $job.Status = 'wartet'; [void]$work.Add($job)
 }
-$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0
+$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0; $S.UpStarted = $false
 if ($S.TempoFile -and (Test-Path -LiteralPath $S.TempoFile)) { try { (Get-Content -LiteralPath $S.TempoFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $S.Tempo[$_.Name] = [double]$_.Value } } catch {} }
+
+# Bei balanced/speed skaliert AMF mit 2 parallelen Streams (~128 fps statt ~110 fps); quality bleibt bei 1 Stream (~61 fps).
+$S.MaxEnc = if ($S.Preset -eq 'quality') { 1 } else { 2 }
+$sharedFac = if ($S.Preset -eq 'speed') { 1.25 } elseif ($S.Preset -eq 'balanced') { 1.16 } else { 1.0 }
+$defaultGpu = if ($S.Preset -eq 'quality') { 13.5 } elseif ($S.Preset -eq 'speed') { 29.0 } else { 26.5 }
+
 # Startwerte gelten nur, bis der erste Durchlauf gemessen ist
 $S.ReadSpeed = if ($work.Count) { Speed ('holen ' + [IO.Path]::GetPathRoot($work[0].Src)) 90 } else { 90 }
-$S.GpuSpeed  = Speed ('gpu ' + $S.Preset) 22
+$S.GpuSpeed  = Speed ('gpu ' + $S.Preset) $defaultGpu
 $destSpeed   = if ($S.CompDir) { Speed ('ziel ' + [IO.Path]::GetPathRoot($S.CompDir)) 30 } else { 30 }
-$S.Work = @(Sort-Work @($work | Where-Object { -not $_.OnlyBackup }) $S.ReadSpeed $S.GpuSpeed $destSpeed) + @($work | Where-Object { $_.OnlyBackup })
+$encList = @($work | Where-Object { -not $_.OnlyBackup })
+$bkList  = @($work | Where-Object { $_.OnlyBackup })
+$S.Work  = @(Sort-Work $encList $S.ReadSpeed $S.GpuSpeed $destSpeed $S.MaxEnc $sharedFac) + $bkList
+
 $swAll = [Diagnostics.Stopwatch]::StartNew()
 $S.EncQ = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
 $S.UpQ  = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
 $S.FetchDone = $false; $S.EncDone = $false
-Log ("{0} Dateien zu bearbeiten ({1}), {2} schon vorhanden. QP {3}, Preset {4}" -f $work.Count, (GB ($work | ForEach-Object { $_.Size } | Measure-Object -Sum).Sum), $S.CountSkip, $S.QP, $S.Preset)
+Log ("{0} Dateien zu bearbeiten ({1}), {2} schon vorhanden. QP {3}, Preset {4} ({5}x GPU)" -f $work.Count, (GB ($work | ForEach-Object { $_.Size } | Measure-Object -Sum).Sum), $S.CountSkip, $S.QP, $S.Preset, $S.MaxEnc)
 
 $stages = @((New-Stage $fetchCode), (New-Stage $upCode))
 $cancelled = $false
 try {
     while ($true) {
         if ($S.Cancel) { throw 'Abgebrochen' }
-        if ($S.Pause) { break }                         # aktuelles Video ist fertig -> anhalten
-        $job = $null
-        if (-not $S.EncQ.TryDequeue([ref]$job)) {
-            if ($S.FetchDone -and $S.EncQ.IsEmpty) { break }
-            Start-Sleep -Milliseconds 200; continue
+        Account-Gpu
+
+        # 1. Fertige Encodes einsammeln und direkt an Upload weitergeben
+        for ($i = $script:encs.Count - 1; $i -ge 0; $i--) {
+            $e = $script:encs[$i]
+            if ($e.Proc.HasExited) {
+                $script:encs.RemoveAt($i)
+                try { Complete-Work $e } catch { Fail $e.Job $_ }
+            }
         }
-        if ($job.Failed) { continue }
-        try {
-            Start-Work $job; Wait-Work $job; $job.NeedOut = $false
-            $job.Status = 'wartet auf Upload'; $S.UpQ.Enqueue($job)
-        } catch { Fail $job $_ }
+
+        # 2. Freie GPU-Slots aus EncQ nachfüllen (solange nicht pausiert)
+        while (-not $S.Pause -and $script:encs.Count -lt $S.MaxEnc) {
+            # Warm-Start: ganz am Anfang einen kleinen ersten Clip nicht ausbremsen, damit Upload sofort anläuft
+            if ($S.MaxEnc -gt 1 -and $script:encs.Count -eq 1 -and -not $S.UpStarted -and $encList.Count -gt 1 -and $script:encs[0].Job.Size -lt 1.5GB) { break }
+            $job = $null
+            if (-not $S.EncQ.TryDequeue([ref]$job)) { break }
+            if ($job.Failed) { continue }
+            try {
+                if (-not (Start-Work $job)) {
+                    $job.NeedOut = $false; $job.Status = 'wartet auf Upload'; $S.UpStarted = $true; $S.UpQ.Enqueue($job)
+                }
+            } catch { Fail $job $_ }
+        }
+
+        # 3. Fortschritt aktualisieren oder sauber beenden
+        Poll-Encodes
+        if ($script:encs.Count -eq 0) {
+            if ($S.Pause) { break }
+            if ($S.FetchDone -and $S.EncQ.IsEmpty) { break }
+        }
+        Start-Sleep -Milliseconds 100
     }
 } catch {
     $cancelled = $true; $S.Cancel = $true
 } finally {
+    Account-Gpu
     $S.EncDone = $true
-    if ($script:enc) { try { $script:enc.Proc.Kill() } catch {}; $script:enc = $null }
-    $S.TxtEnc = ''
+    foreach ($e in @($script:encs)) { try { $e.Proc.Kill() } catch {}; Remove-Quiet $e.Prog; Remove-Quiet $e.Job.Out }
+    $script:encs.Clear()
+    $S.TxtEnc = ''; $S.EncLeft = 0.0
 }
 
 # auf Holen und Hochladen warten (Hochladen arbeitet seine Warteschlange noch ab)
-while (@($stages | Where-Object { -not $_.H.IsCompleted }).Count -gt 0) { Start-Sleep -Milliseconds 200 }
+while (@($stages | Where-Object { -not $_.H.IsCompleted }).Count -gt 0) { Start-Sleep -Milliseconds 150 }
 foreach ($st in $stages) { foreach ($e in $st.PS.Streams.Error) { Log "FEHLER (intern): $e" }; $st.PS.Dispose() }
 
 $left = $null
 while ($S.EncQ.TryDequeue([ref]$left)) { Remove-Quiet $left.Local }
 foreach ($j in $work) { if (-not $j.Done -and -not $j.Failed) { $j.Status = if ($cancelled) { 'wartet (abgebrochen)' } else { 'wartet (pausiert)' } } }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 200
 Get-ChildItem -LiteralPath $Temp -File -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Quiet $_.FullName }
 $S.TxtCopy = ''; $S.TxtEnc = ''; $S.TxtUp = ''
 if ($S.TempoFile -and $S.Tempo.Count) { try { $S.Tempo | ConvertTo-Json | Set-Content -LiteralPath $S.TempoFile -Encoding UTF8 } catch {} }
