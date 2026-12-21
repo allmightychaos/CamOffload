@@ -6,7 +6,7 @@
     <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="16,12"/>
   </Style>
   <Style x:Key="Head" TargetType="TextBlock">
-    <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="14"/><Setter Property="Foreground" Value="{DynamicResource Text}"/>
+    <Setter Property="FontWeight" Value="Bold"/><Setter Property="FontSize" Value="14.5"/><Setter Property="Foreground" Value="{DynamicResource Text}"/>
   </Style>
   <Style x:Key="Hint" TargetType="TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource Text2}"/><Setter Property="VerticalAlignment" Value="Center"/>
@@ -205,17 +205,20 @@
     </Setter.Value></Setter>
   </Style>
   <Style TargetType="ListViewItem">
-    <Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    <Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Background" Value="Transparent"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
     <Setter Property="Template"><Setter.Value>
       <ControlTemplate TargetType="ListViewItem">
-        <Border x:Name="b" Background="Transparent" CornerRadius="4" Padding="0,5" Margin="0,1"><GridViewRowPresenter VerticalAlignment="Center"/></Border>
+        <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="4" Padding="0,5" Margin="0,1"><GridViewRowPresenter VerticalAlignment="Center"/></Border>
         <ControlTemplate.Triggers>
           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
           <Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Select}"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
-    <Style.Triggers><DataTrigger Binding="{Binding Excluded}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextOff}"/></DataTrigger></Style.Triggers>
+    <Style.Triggers>
+      <Trigger Property="ItemsControl.AlternationIndex" Value="1"><Setter Property="Background" Value="{DynamicResource RowAlt}"/></Trigger>
+      <DataTrigger Binding="{Binding Excluded}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextOff}"/></DataTrigger>
+    </Style.Triggers>
   </Style>
   <Style TargetType="ListView">
     <Setter Property="Foreground" Value="{DynamicResource Text}"/>

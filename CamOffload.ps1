@@ -120,9 +120,9 @@ function Set-Theme($design) {
         }
     }
     $pal = if ($dark) {
-        @{ Bg = '202020'; Card = '2B2B2B'; CardLine = '3A3A3A'; Text = 'FFFFFF'; Text2 = 'C5C5C5'; TextOff = '7A7A7A'; Ctl = '373737'; CtlOff = '2D2D2D'; CtlLine = '4A4A4A'; Hover = '353535'; Select = '404040'; Menu = '2C2C2C'; Accent = '4CC2FF'; AccentText = '000000' }
+        @{ Bg = '202020'; Card = '2B2B2B'; CardLine = '3A3A3A'; RowAlt = '313131'; Text = 'FFFFFF'; Text2 = 'C5C5C5'; TextOff = '7A7A7A'; Ctl = '373737'; CtlOff = '2D2D2D'; CtlLine = '4A4A4A'; Hover = '383838'; Select = '424242'; Menu = '2C2C2C'; Accent = '4CC2FF'; AccentText = '000000' }
     } else {
-        @{ Bg = 'F3F3F3'; Card = 'FBFBFB'; CardLine = 'E5E5E5'; Text = '1B1B1B'; Text2 = '5D5D5D'; TextOff = '9D9D9D'; Ctl = 'FFFFFF'; CtlOff = 'F5F5F5'; CtlLine = 'CFCFCF'; Hover = 'F0F0F0'; Select = 'E3EEF9'; Menu = 'FFFFFF'; Accent = '005FB8'; AccentText = 'FFFFFF' }
+        @{ Bg = 'F3F3F3'; Card = 'FBFBFB'; CardLine = 'E5E5E5'; RowAlt = 'F2F2F2'; Text = '1B1B1B'; Text2 = '5D5D5D'; TextOff = '9D9D9D'; Ctl = 'FFFFFF'; CtlOff = 'F5F5F5'; CtlLine = 'CFCFCF'; Hover = 'EAEAEA'; Select = 'DCEAF8'; Menu = 'FFFFFF'; Accent = '005FB8'; AccentText = 'FFFFFF' }
     }
     $brushes = ($pal.GetEnumerator() | ForEach-Object { '<SolidColorBrush x:Key="{0}" Color="#{1}"/>' -f $_.Key, $_.Value }) -join ''
     $dict = [Windows.Markup.XamlReader]::Parse('<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">' + $brushes + '</ResourceDictionary>')
@@ -312,7 +312,7 @@ function Pick-Folder($desc, $start) {
 function Load-Folder($path) {
     $files = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\(System Volume Information|\$RECYCLE\.BIN)\\' })
-    $cfg.quelle = $path; $lblSrc.Text = "$path   ($($files.Count) Dateien)"
+    $cfg.quelle = $path; $lblSrc.FontStyle = 'Normal'; $lblSrc.Text = "$path   ($($files.Count) Dateien)"
     Load-Files $files $path
 }
 
@@ -324,7 +324,7 @@ $btnFiles.Add_Click({
     if ($d.ShowDialog($form) -eq $true) {
         $files = @($d.FileNames | ForEach-Object { Get-Item -LiteralPath $_ })
         $base = Split-Path $d.FileNames[0]; $cfg.quelle = $base
-        $lblSrc.Text = "$($files.Count) einzelne Dateien aus $base"
+        $lblSrc.FontStyle = 'Normal'; $lblSrc.Text = "$($files.Count) einzelne Dateien aus $base"
         Load-Files $files $base
     }
 })
@@ -604,5 +604,5 @@ if ($SelfTest) {
     try { $enc.Save($fs) } finally { $fs.Dispose() }
     $form.Close(); "GUI OK -> $out"; return
 }
-if ($cfg.quelle -and (Test-Path -LiteralPath $cfg.quelle)) { $lblSrc.Text = "Vorschlag: $($cfg.quelle)  (mit 'Ordner wählen' laden)" }
+if ($cfg.quelle -and (Test-Path -LiteralPath $cfg.quelle -ErrorAction SilentlyContinue)) { $lblSrc.FontStyle = 'Italic'; $lblSrc.Text = "Vorschlag: $($cfg.quelle)  (mit 'Ordner wählen' laden)" }
 [void]$form.ShowDialog()
