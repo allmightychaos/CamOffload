@@ -338,24 +338,30 @@ function Fail($job, $err) {
     Log "FEHLER bei $($job.Name): $msg"
     Remove-Quiet $job.Out; Remove-Quiet $job.Local
     $consec = 0; $doPause = $false; $reason = ''
-    $rootGone = $false
-    $chkPaths = @($job.Src, $Temp)
-    if ($job.OnlyBackup -or $S.Backup) { $chkPaths += $S.BackupDir }
-    if (-not $job.OnlyBackup) { $chkPaths += $S.CompDir }
-    foreach ($p in $chkPaths) {
+    $rootGone = $false; $destGone = $false
+    foreach ($p in @($job.Src, $Temp)) {
         if (-not $p) { continue }
         $r = [IO.Path]::GetPathRoot($p)
         if ($r -and -not (Test-Path -LiteralPath $r -ErrorAction SilentlyContinue)) { $rootGone = $true; break }
+    }
+    $dstPaths = @()
+    if ($job.OnlyBackup -or $S.Backup) { $dstPaths += $S.BackupDir }
+    if (-not $job.OnlyBackup) { $dstPaths += $S.CompDir }
+    foreach ($p in $dstPaths) {
+        if (-not $p) { continue }
+        $r = [IO.Path]::GetPathRoot($p)
+        if ($r -and -not (Test-Path -LiteralPath $r -ErrorAction SilentlyContinue)) { $destGone = $true; $rootGone = $true; break }
     }
     [Threading.Monitor]::Enter($S.SyncRoot)
     try {
         $S['CountFail'] += 1
         $S['ConsecFail'] += 1
         $consec = $S['ConsecFail']
+        if ($destGone) { $S['DestGone'] = $true }
         if (-not $S['Pause'] -and ($rootGone -or $consec -ge 2)) {
             $S['Pause'] = $true
             $doPause = $true
-            $reason = if ($rootGone) { 'Laufwerk/Pfad nicht mehr erreichbar' } else { "$consec Fehler in Folge" }
+            $reason = if ($destGone) { 'Ziellaufwerk nicht mehr erreichbar' } elseif ($rootGone) { 'Laufwerk/Pfad nicht mehr erreichbar' } else { "$consec Fehler in Folge" }
         }
     } finally { [Threading.Monitor]::Exit($S.SyncRoot) }
     if ($doPause) { Log "Auto-Pause: $reason. Laufende Vorgänge werden sauber beendet." }
@@ -487,7 +493,7 @@ function Finish($job) {
 }
 try {
     while ($true) {
-        if ($S.Cancel) { return }
+        if ($S.Cancel -or $S.DestGone) { return }
         $job = $null
         if ($S.UpQ.TryDequeue([ref]$job)) { try { Finish $job } catch { Fail $job $_ } }
         elseif ($S.EncDone -and $S.FetchDone -and $S.UpQ.IsEmpty) { return }
@@ -648,7 +654,7 @@ foreach ($job in $S.Jobs) {
     if ([IO.File]::Exists($target)) { $job.Status = 'schon vorhanden, übersprungen'; $job.Done = $true; $job.Skipped = $true; $S.CountSkip++; $S.BytesDone += $job.Size; continue }
     $job.Status = 'wartet'; [void]$work.Add($job)
 }
-$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0; $S.UpStarted = $false; $S.ConsecFail = 0
+$S.Tempo = [hashtable]::Synchronized(@{}); $S.EncLeft = 0.0; $S.BusyCopy = 0.0; $S.BusyEnc = 0.0; $S.BusyUp = 0.0; $S.UpStarted = $false; $S.ConsecFail = 0; $S.DestGone = $false
 if ($S.TempoFile -and (Test-Path -LiteralPath $S.TempoFile)) { try { (Get-Content -LiteralPath $S.TempoFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $S.Tempo[$_.Name] = [double]$_.Value } } catch {} }
 
 # Bei balanced/speed skaliert AMF mit 2 parallelen Streams (~128 fps statt ~110 fps); quality bleibt bei 1 Stream (~61 fps).

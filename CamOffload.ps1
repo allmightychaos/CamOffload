@@ -424,6 +424,12 @@ $btnStart.Add_Click({
     if ($nComp -and -not $comp) { [void](Msg 'Bitte einen Ordner für die komprimierten Dateien angeben.' 'Warning'); return }
     if ($needBk -and -not $bk) { [void](Msg 'Bitte einen Ordner für die Originale angeben.' 'Warning'); return }
     if ([bool]$cbKeep.IsChecked -and $nComp -and $bk.TrimEnd('\') -eq $comp.TrimEnd('\')) { [void](Msg 'Originale und komprimierte Dateien brauchen verschiedene Ordner.' 'Warning'); return }
+    if ($nComp -gt 0) {
+        $missTools = @('ffmpeg', 'ffprobe' | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+        if ($missTools) {
+            [void](Msg ("Fehlende Programme im PATH: {0}`n`nBitte FFmpeg installieren (z. B. winget install Gyan.FFmpeg) und CamOffload neu starten." -f ($missTools -join ', ')) 'Error'); return
+        }
+    }
     $dupes = @($sel | Group-Object { $_.File.Name } | Where-Object Count -gt 1)
     if ($dupes) { [void](Msg ("Gleicher Dateiname mehrfach ausgewählt (alles landet in einem Ordner):`n`n" + (($dupes | ForEach-Object Name) -join "`n")) 'Warning'); return }
 
@@ -449,6 +455,8 @@ $btnStart.Add_Click({
     }
     $destNeed = @{}
     foreach ($s in $sel) {
+        $target = if ($s.OnlyBackup) { Join-Path $bk $s.File.Name } else { Join-Path $comp $s.File.Name }
+        if (Test-Path -LiteralPath $target -ErrorAction SilentlyContinue) { continue }
         if ($s.OnlyBackup -or [bool]$cbKeep.IsChecked) {
             $rk = ([IO.Path]::GetPathRoot($bk)).ToUpperInvariant()
             if ($rk -match '^[A-Z]:\\$') { $destNeed[$rk] = [double]$destNeed[$rk] + $s.File.Length }
@@ -504,7 +512,7 @@ $btnStart.Add_Click({
         TempDir = $TempDir; LogDir = (Join-Path $App 'logs'); TempoFile = (Join-Path $App 'tempo.json')
         Backup = [bool]$cbKeep.IsChecked; BackupDir = $bk; DeleteVerified = [bool]$cbDelSrc.IsChecked; AppName = 'CamOffload'; CompDir = $comp; QP = [int]$cbQP.SelectedItem; Preset = [string]$cbPreset.SelectedItem; MinMbps = 50
         DeleteList = $del; BatchSrc = $BatchSrc; BatchDst = $BatchDst; BatchState = $BatchState
-        Pause = $false; Cancel = $false; Done = $false; TxtCopy = ''; TxtEnc = ''; TxtUp = ''
+        Pause = $false; Cancel = $false; DestGone = $false; Done = $false; TxtCopy = ''; TxtEnc = ''; TxtUp = ''
         BytesTotal = [double](($jobs | ForEach-Object { $_.Size } | Measure-Object -Sum).Sum); BytesDone = 0.0; BytesOut = 0.0; CountDone = 0; CountSkip = 0; CountFail = 0
     })
     $tbLog.Clear()
@@ -536,6 +544,8 @@ $timer.Add_Tick({
     Set-Progress 'Enc'  $S.TxtEnc
     Set-Progress 'Up'   $S.TxtUp
     $form.Title = 'CamOffload  -  {0}/{1} fertig' -f ($S.CountDone + $S.CountSkip), $S.Jobs.Count
+    $pauseLbl = if ($S.Pause) { 'Weiter' } else { 'Pause' }
+    if ($btnPause.Content -ne $pauseLbl) { $btnPause.Content = $pauseLbl }
     if ($S.Done -or $script:handle.IsCompleted) {
         $timer.Stop()
         $added = $false
